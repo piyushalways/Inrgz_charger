@@ -86,6 +86,7 @@
 #define SENSOR_SERVICE_UUID             0x1525
 #define LUX_CHAR_UUID                   0x1526
 #define DB_CHAR_UUID                    0x1527
+#define TEMP_CHAR_UUID                  0x1530
 
 // Flash Data Service UUIDs (same base)
 #define FLASH_DATA_SERVICE_UUID         0x1528
@@ -178,12 +179,15 @@
 
 // Vibrator Service UUIDs (same custom base)
 #define VIBRATOR_SERVICE_UUID       0x152D
-#define VIBRATOR_CMD_CHAR_UUID      0x152E
-#define VIBRATOR_STATUS_CHAR_UUID   0x152F
+#define VIB_CONTROL_CHAR_UUID       0x152E   // Write 1 byte: 0=stop, 1=start
+#define VIB_INTENSITY_CHAR_UUID     0x1531   // Write 1 byte: 0-100 duty cycle %
+#define VIB_TIMER_CHAR_UUID         0x1532   // Write 4 bytes: countdown seconds (0=disable)
+#define VIB_STATUS_CHAR_UUID        0x152F   // Read/Notify 1 byte: current mode
 
 // Vibrator modes
 #define VIB_MODE_STOP               0
-#define VIB_MODE_TIMER              1   // Repeating countdown, vibrate 5s at 50% each cycle
+#define VIB_MODE_RUNNING            1   // Motor running (manual start or timer triggered)
+#define VIB_MODE_TIMER              2   // Timer countdown active (motor not yet running)
 
 // PWM top value: 0-100 maps directly to duty cycle percent
 #define VIB_PWM_TOP_VALUE           100
@@ -235,10 +239,13 @@ static ble_gap_adv_data_t m_adv_data =
 static uint16_t                  m_sensor_service_handle;
 static ble_gatts_char_handles_t  m_lux_char_handles;
 static ble_gatts_char_handles_t  m_db_char_handles;
+static ble_gatts_char_handles_t  m_temp_char_handles;
 
 // Vibrator Service BLE handles
 static uint16_t                  m_vibrator_service_handle;
-static ble_gatts_char_handles_t  m_vib_cmd_char_handles;
+static ble_gatts_char_handles_t  m_vib_control_char_handles;
+static ble_gatts_char_handles_t  m_vib_intensity_char_handles;
+static ble_gatts_char_handles_t  m_vib_timer_char_handles;
 static ble_gatts_char_handles_t  m_vib_status_char_handles;
 
 // Flash Data Service BLE handles
@@ -283,6 +290,7 @@ static nrf_pwm_values_common_t m_pwm_duty;
 static nrf_pwm_sequence_t m_pwm_seq;
 
 static uint8_t  m_vib_mode = VIB_MODE_STOP;
+static uint8_t  m_vib_intensity = 50;                    // Duty cycle % (default 50, settable via BLE)
 static volatile bool m_vib_timer_expired  = false;
 static volatile bool m_vib_stop_pending   = false;
 static volatile int32_t m_vib_countdown_remaining = 0;  // Seconds remaining (countdown mode)
@@ -1286,6 +1294,22 @@ static void sensor_service_init(void)
                                   &m_db_char_handles);
     APP_ERROR_CHECK(err_code);
 
+    // Temperature characteristic: read + notify, 2 bytes (int16_t, 0.1°C units)
+    memset(&add_char_params, 0, sizeof(add_char_params));
+    add_char_params.uuid              = TEMP_CHAR_UUID;
+    add_char_params.uuid_type         = m_custom_uuid_type;
+    add_char_params.max_len           = 2;
+    add_char_params.init_len          = 2;
+    add_char_params.char_props.read   = 1;
+    add_char_params.char_props.notify = 1;
+    add_char_params.read_access       = SEC_OPEN;
+    add_char_params.cccd_write_access = SEC_OPEN;
+
+    err_code = characteristic_add(m_sensor_service_handle,
+                                  &add_char_params,
+                                  &m_temp_char_handles);
+    APP_ERROR_CHECK(err_code);
+
     NRF_LOG_INFO("Sensor service initialized");
 }
 
@@ -1393,9 +1417,42 @@ static void vibrator_service_init(void)
                                         &m_vibrator_service_handle);
     APP_ERROR_CHECK(err_code);
 
-    // Timer characteristic: write 4 bytes (uint32_t seconds, LE). 0 = disable.
+    // 1. Control characteristic: write 1 byte (0=stop, 1=start vibrator now)
     memset(&add_char_params, 0, sizeof(add_char_params));
-    add_char_params.uuid                     = VIBRATOR_CMD_CHAR_UUID;
+    add_char_params.uuid                     = VIB_CONTROL_CHAR_UUID;
+    add_char_params.uuid_type                = m_custom_uuid_type;
+    add_char_params.max_len                  = 1;
+    add_char_params.init_len                 = 1;
+    add_char_params.char_props.write         = 1;
+    add_char_params.char_props.write_wo_resp = 1;
+    add_char_params.read_access              = SEC_OPEN;
+    add_char_params.write_access             = SEC_OPEN;
+
+    err_code = characteristic_add(m_vibrator_service_handle,
+                                  &add_char_params,
+                                  &m_vib_control_char_handles);
+    APP_ERROR_CHECK(err_code);
+
+    // 2. Intensity characteristic: read + write 1 byte (0-100 duty cycle %)
+    memset(&add_char_params, 0, sizeof(add_char_params));
+    add_char_params.uuid                     = VIB_INTENSITY_CHAR_UUID;
+    add_char_params.uuid_type                = m_custom_uuid_type;
+    add_char_params.max_len                  = 1;
+    add_char_params.init_len                 = 1;
+    add_char_params.char_props.read          = 1;
+    add_char_params.char_props.write         = 1;
+    add_char_params.char_props.write_wo_resp = 1;
+    add_char_params.read_access              = SEC_OPEN;
+    add_char_params.write_access             = SEC_OPEN;
+
+    err_code = characteristic_add(m_vibrator_service_handle,
+                                  &add_char_params,
+                                  &m_vib_intensity_char_handles);
+    APP_ERROR_CHECK(err_code);
+
+    // 3. Timer characteristic: write 4 bytes (uint32_t seconds, 0=disable timer)
+    memset(&add_char_params, 0, sizeof(add_char_params));
+    add_char_params.uuid                     = VIB_TIMER_CHAR_UUID;
     add_char_params.uuid_type                = m_custom_uuid_type;
     add_char_params.max_len                  = 4;
     add_char_params.init_len                 = 4;
@@ -1406,12 +1463,12 @@ static void vibrator_service_init(void)
 
     err_code = characteristic_add(m_vibrator_service_handle,
                                   &add_char_params,
-                                  &m_vib_cmd_char_handles);
+                                  &m_vib_timer_char_handles);
     APP_ERROR_CHECK(err_code);
 
-    // Status characteristic: read + notify, 1 byte
+    // 4. Status characteristic: read + notify, 1 byte (current mode)
     memset(&add_char_params, 0, sizeof(add_char_params));
-    add_char_params.uuid              = VIBRATOR_STATUS_CHAR_UUID;
+    add_char_params.uuid              = VIB_STATUS_CHAR_UUID;
     add_char_params.uuid_type         = m_custom_uuid_type;
     add_char_params.max_len           = 1;
     add_char_params.init_len          = 1;
@@ -1498,7 +1555,7 @@ static void flash_transfer_send_next(void)
 }
 
 
-static void sensor_update_ble(uint16_t lux_value, uint8_t db_value)
+static void sensor_update_ble(uint16_t lux_value, uint8_t db_value, int16_t temp_value)
 {
     if (m_conn_handle == BLE_CONN_HANDLE_INVALID)
         return;
@@ -1516,6 +1573,12 @@ static void sensor_update_ble(uint16_t lux_value, uint8_t db_value)
     gatts_value.len     = sizeof(db_value);
     gatts_value.p_value = &db_value;
     sd_ble_gatts_value_set(m_conn_handle, m_db_char_handles.value_handle, &gatts_value);
+
+    // Update temperature in GATT database
+    memset(&gatts_value, 0, sizeof(gatts_value));
+    gatts_value.len     = sizeof(temp_value);
+    gatts_value.p_value = (uint8_t *)&temp_value;
+    sd_ble_gatts_value_set(m_conn_handle, m_temp_char_handles.value_handle, &gatts_value);
 
     // Send lux notification (errors ignored if not subscribed)
     {
@@ -1536,6 +1599,17 @@ static void sensor_update_ble(uint16_t lux_value, uint8_t db_value)
         hvx.type   = BLE_GATT_HVX_NOTIFICATION;
         hvx.p_len  = &len;
         hvx.p_data = &db_value;
+        sd_ble_gatts_hvx(m_conn_handle, &hvx);
+    }
+
+    // Send temperature notification
+    {
+        uint16_t len = sizeof(temp_value);
+        ble_gatts_hvx_params_t hvx = {0};
+        hvx.handle = m_temp_char_handles.value_handle;
+        hvx.type   = BLE_GATT_HVX_NOTIFICATION;
+        hvx.p_len  = &len;
+        hvx.p_data = (uint8_t *)&temp_value;
         sd_ble_gatts_hvx(m_conn_handle, &hvx);
     }
 }
@@ -1724,11 +1798,57 @@ static void ble_evt_handler(ble_evt_t const * p_ble_evt, void * p_context)
                 NRF_LOG_INFO("Time synced: epoch=%d at boot_sec=%d",
                              m_time_sync_epoch, m_time_sync_boot_seconds);
             }
-            else if (p_evt_write->handle == m_vib_cmd_char_handles.value_handle
+            // --- Vibrator: Control (0x152E) ---
+            else if (p_evt_write->handle == m_vib_control_char_handles.value_handle
+                     && p_evt_write->len == 1)
+            {
+                uint8_t cmd = p_evt_write->data[0];
+                if (cmd == 0)
+                {
+                    // Stop vibrator and any running timer
+                    vibrator_stop();
+                    NRF_LOG_INFO("Vibrator: stopped via control");
+                }
+                else
+                {
+                    // Start vibrator immediately at current intensity
+                    nrfx_pwm_stop(&m_pwm0, false);
+                    app_timer_stop(m_vib_countdown_timer_id);
+                    app_timer_stop(m_vib_duration_timer_id);
+                    vibrator_start(m_vib_intensity);
+                    m_vib_mode = VIB_MODE_RUNNING;
+                    vib_status_notify(VIB_MODE_RUNNING);
+                    NRF_LOG_INFO("Vibrator: started at %d%%", m_vib_intensity);
+                }
+            }
+            // --- Vibrator: Intensity (0x1531) ---
+            else if (p_evt_write->handle == m_vib_intensity_char_handles.value_handle
+                     && p_evt_write->len == 1)
+            {
+                uint8_t intensity = p_evt_write->data[0];
+                if (intensity > 100) intensity = 100;
+                m_vib_intensity = intensity;
+
+                // Update GATT value so phone can read it back
+                ble_gatts_value_t gatts_value;
+                memset(&gatts_value, 0, sizeof(gatts_value));
+                gatts_value.len     = 1;
+                gatts_value.p_value = &m_vib_intensity;
+                sd_ble_gatts_value_set(m_conn_handle,
+                                       m_vib_intensity_char_handles.value_handle,
+                                       &gatts_value);
+
+                // If motor is currently running, update duty cycle live
+                if (m_vib_mode == VIB_MODE_RUNNING)
+                {
+                    vibrator_start(m_vib_intensity);
+                }
+                NRF_LOG_INFO("Vibrator: intensity set to %d%%", m_vib_intensity);
+            }
+            // --- Vibrator: Timer (0x1532) ---
+            else if (p_evt_write->handle == m_vib_timer_char_handles.value_handle
                      && p_evt_write->len == 4)
             {
-                // Write 4 bytes = timer value in seconds (uint32_t LE)
-                // New value overwrites any running timer
                 uint32_t seconds = 0;
                 memcpy(&seconds, p_evt_write->data, 4);
                 if (seconds > 86400) seconds = 86400;
@@ -1740,7 +1860,6 @@ static void ble_evt_handler(ble_evt_t const * p_ble_evt, void * p_context)
 
                 if (seconds == 0)
                 {
-                    // Writing 0 = disable timer
                     m_vib_mode = VIB_MODE_STOP;
                     m_vib_timer_value = 0;
                     vib_status_notify(VIB_MODE_STOP);
@@ -1752,7 +1871,7 @@ static void ble_evt_handler(ble_evt_t const * p_ble_evt, void * p_context)
                     m_vib_timer_value = seconds;
                     vibrator_start_countdown(seconds);
                     vib_status_notify(VIB_MODE_TIMER);
-                    NRF_LOG_INFO("Vibrator: timer set to %d seconds (repeating)", seconds);
+                    NRF_LOG_INFO("Vibrator: timer set to %d seconds", seconds);
                 }
             }
         } break;
@@ -1925,8 +2044,8 @@ static void read_and_update_sensors(void)
     flash_sensor_store(temp_f, lux_f, db_f);
     flash_data_update_count();
 
-    // Update BLE characteristics and send notifications
-    sensor_update_ble(lux_int, db_val);
+    // Update BLE characteristics and send notifications (temp in 0.1°C units)
+    sensor_update_ble(lux_int, db_val, (int16_t)temp_c_x10);
 }
 
 
@@ -2055,10 +2174,12 @@ int main(void)
         if (m_vib_timer_expired)
         {
             m_vib_timer_expired = false;
-            // Countdown finished: vibrate at 50% for 5 seconds
-            vibrator_start(50);
+            // Countdown finished: vibrate at current intensity for 5 seconds
+            vibrator_start(m_vib_intensity);
+            m_vib_mode = VIB_MODE_RUNNING;
+            vib_status_notify(VIB_MODE_RUNNING);
             app_timer_start(m_vib_duration_timer_id, APP_TIMER_TICKS(5000), NULL);
-            NRF_LOG_INFO("Vibrator: countdown expired, running 5s at 50%%");
+            NRF_LOG_INFO("Vibrator: countdown expired, running 5s at %d%%", m_vib_intensity);
         }
         if (m_vib_stop_pending)
         {
