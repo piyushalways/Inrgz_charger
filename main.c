@@ -12,7 +12,7 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <math.h>
+// #include <math.h>  // Removed: using integer-only math to drop libm dependency
 #include "nordic_common.h"
 #include "nrf.h"
 #include "app_error.h"
@@ -27,7 +27,7 @@
 #include "boards.h"
 #include "app_timer.h"
 #include "app_button.h"
-#include "ble_lbs.h"
+// #include "ble_lbs.h"  // LBS commented out: no physical button/LED on real PCB
 #include "nrf_ble_gatt.h"
 #include "nrf_ble_qwr.h"
 #include "nrf_pwr_mgmt.h"
@@ -126,8 +126,11 @@
 // PDM buffer size (samples per buffer)
 #define PDM_BUFFER_SIZE         256
 
-// Sensor read interval (500 ms)
+// Sensor read interval (60s)
 #define SENSOR_READ_INTERVAL    APP_TIMER_TICKS(60000)
+
+// PDM pre-wake: start PDM 300ms before sensor read to fill buffer
+#define PDM_PREWAKE_INTERVAL    APP_TIMER_TICKS(59700)  // 60s - 300ms
 
 // GPIO interrupt pin (hall sensor)
 #define GPIO_INT_PIN            28
@@ -174,6 +177,10 @@
 #define RECORDS_PER_PAGE        (FLASH_PAGE_SIZE / SENSOR_RECORD_SIZE)  // 204
 #define SENSOR_MAX_RECORDS      (RECORDS_PER_PAGE * 10)                 // 2040
 
+// Battery Service (standard BLE BAS, UUID 0x180F)
+#define BAS_SERVICE_UUID            0x180F
+#define BAS_BATT_LEVEL_CHAR_UUID    0x2A19
+
 // Vibrator motor pin
 #define VIBRATOR_PIN                13      // P0.13
 
@@ -197,9 +204,9 @@
 
 // Sensor reading (20 bytes, word-aligned)
 typedef struct {
-    float    temp;      // Temperature in °C
-    float    lux;       // Lux value
-    float    db;        // Sound level dB
+    int32_t  temp_x10;  // Temperature in 0.1°C units (integer)
+    int32_t  lux_x100;  // Lux in centilux (integer, /100 for lux)
+    int32_t  db;        // Sound level dB (integer)
     uint32_t seq_num;   // Sequence number (for boot scan)
     uint32_t timestamp; // Seconds since boot (< 1B) or Unix epoch (>= 1B)
 } sensor_reading_t;
@@ -208,11 +215,12 @@ typedef struct {
 // ==================== BLE Variables ====================
 APP_TIMER_DEF(m_auth_timer_id);
 APP_TIMER_DEF(m_sensor_timer_id);
+APP_TIMER_DEF(m_pdm_prewake_timer_id);
 APP_TIMER_DEF(m_led_off_timer_id);
 APP_TIMER_DEF(m_batt_timer_id);
 APP_TIMER_DEF(m_ble_active_timer_id);
 
-BLE_LBS_DEF(m_lbs);
+// BLE_LBS_DEF(m_lbs);  // LBS commented out
 NRF_BLE_GATT_DEF(m_gatt);
 NRF_BLE_QWR_DEF(m_qwr);
 
@@ -240,6 +248,10 @@ static uint16_t                  m_sensor_service_handle;
 static ble_gatts_char_handles_t  m_lux_char_handles;
 static ble_gatts_char_handles_t  m_db_char_handles;
 static ble_gatts_char_handles_t  m_temp_char_handles;
+
+// Battery Service BLE handles
+static uint16_t                  m_bas_service_handle;
+static ble_gatts_char_handles_t  m_bas_batt_level_handles;
 
 // Vibrator Service BLE handles
 static uint16_t                  m_vibrator_service_handle;
@@ -274,6 +286,7 @@ static const nrfx_twi_t m_twi = NRFX_TWI_INSTANCE(0);
 static int16_t           m_pdm_buffer[2][PDM_BUFFER_SIZE];
 static uint8_t           m_pdm_buffer_idx = 0;
 static volatile int64_t  m_sound_mean_sq  = 0;
+static volatile bool     m_pdm_wake_pending    = false;
 static volatile bool     m_sensor_read_pending = false;
 static volatile bool     m_gpio_int_triggered  = false;
 static volatile bool     m_usb_detect_triggered = false;
@@ -390,9 +403,10 @@ static bool apds9306_read_als(uint32_t *als_data)
 }
 
 // Lux = raw * 0.153  (18-bit res, 100ms, Gain 3x)
-static float apds9306_get_lux(uint32_t als_data)
+// Integer version: lux_x100 = raw * 153 / 1000 (centilux for precision)
+static uint32_t apds9306_get_lux_x100(uint32_t als_data)
 {
-    return (float)als_data * 0.153f;
+    return (als_data * 153) / 1000;
 }
 
 
@@ -435,16 +449,41 @@ static void pdm_init_sensor(void)
     NRF_LOG_INFO("PDM initialized");
 }
 
+// Integer log2 approximation: returns log2(x) * 256 (8.8 fixed-point)
+// Used to compute dB without libm float math
+static uint32_t ilog2_fixed(int64_t x)
+{
+    if (x <= 0) return 0;
+    // Find integer part (bit position of MSB)
+    uint32_t msb = 0;
+    int64_t tmp = x;
+    while (tmp > 1) { tmp >>= 1; msb++; }
+    // Fractional part: linear interpolation between powers of 2
+    // frac = (x - 2^msb) / 2^msb, scaled to 0-255
+    int64_t power = ((int64_t)1 << msb);
+    uint32_t frac = 0;
+    if (msb > 0)
+    {
+        frac = (uint32_t)(((x - power) * 256) / power);
+    }
+    return (msb << 8) | (frac & 0xFF);
+}
+
 // Convert mean-of-squares to approximate dB (relative, not calibrated SPL)
-// dB = 10 * log10(mean_sq)  =  20 * log10(rms)
+// dB = 10 * log10(mean_sq) = 10 * log2(mean_sq) / log2(10)
+// log2(10) ≈ 3.3219, so dB ≈ 10 * log2(mean_sq) / 3.3219 ≈ log2(mean_sq) * 3.0103
+// Using fixed-point: dB = ilog2_fixed(mean_sq) * 3010 / (256 * 1000)
+//                       = ilog2_fixed(mean_sq) * 3010 / 256000
+// Simplified: dB ≈ ilog2_fixed * 3 / 256 (±1 dB accuracy)
 static uint8_t compute_db(void)
 {
     int64_t mean_sq = m_sound_mean_sq;
     if (mean_sq <= 0) return 0;
 
-    float db = 10.0f * log10f((float)mean_sq);
-    if (db < 0.0f) db = 0.0f;
-    if (db > 120.0f) db = 120.0f;
+    uint32_t log2_fp = ilog2_fixed(mean_sq);
+    // dB = log2(mean_sq) * 10 / log2(10) = log2_fp * 3010 / 256000
+    uint32_t db = (log2_fp * 3010UL) / 256000UL;
+    if (db > 120) db = 120;
     return (uint8_t)db;
 }
 
@@ -698,9 +737,50 @@ static uint32_t      m_write_index = 0;    // Next slot to write (0..999)
 static uint32_t      m_next_seq    = 1;    // Next sequence number to assign
 static uint32_t      m_total_count = 0;    // Total records stored (capped at MAX)
 
+// Non-blocking flash write state machine
+typedef enum {
+    FLASH_STATE_IDLE,
+    FLASH_STATE_ERASING,       // Page erase in progress
+    FLASH_STATE_WRITING,       // Record write in progress
+} flash_state_t;
+
+static volatile flash_state_t m_flash_state = FLASH_STATE_IDLE;
+static sensor_reading_t       m_pending_reading;   // Buffered for async write
+static uint32_t               m_pending_write_addr;
+
+// Forward declaration for use in callback (defined below via NRF_FSTORAGE_DEF)
+extern nrf_fstorage_t m_sensor_fs;
+
 static void sensor_fs_evt_handler(nrf_fstorage_evt_t * p_evt)
 {
     m_flash_busy = false;
+
+    if (p_evt->result != NRF_SUCCESS)
+    {
+        m_flash_state = FLASH_STATE_IDLE;
+        return;
+    }
+
+    if (m_flash_state == FLASH_STATE_ERASING)
+    {
+        // Erase done, now write the record
+        m_flash_busy = true;
+        ret_code_t err = nrf_fstorage_write(&m_sensor_fs, m_pending_write_addr,
+                                             &m_pending_reading, sizeof(m_pending_reading), NULL);
+        if (err == NRF_SUCCESS)
+        {
+            m_flash_state = FLASH_STATE_WRITING;
+        }
+        else
+        {
+            m_flash_state = FLASH_STATE_IDLE;
+        }
+    }
+    else if (m_flash_state == FLASH_STATE_WRITING)
+    {
+        // Write complete
+        m_flash_state = FLASH_STATE_IDLE;
+    }
 }
 
 NRF_FSTORAGE_DEF(nrf_fstorage_t m_sensor_fs) =
@@ -741,31 +821,57 @@ static void flash_sensor_init(void)
     err_code = nrf_fstorage_init(&m_sensor_fs, &nrf_fstorage_sd, NULL);
     APP_ERROR_CHECK(err_code);
 
-    // Scan all slots to find the highest sequence number
-    uint32_t max_seq   = 0;
-    uint32_t max_idx   = 0;
-    bool     found_any = false;
+    // Fast boot: scan first record of each page to find pages with data,
+    // then scan only the page with the highest sequence number.
+    // Max reads: 10 (page scan) + 204 (slot scan) = 214 instead of 2040.
+    uint32_t max_seq       = 0;
+    uint32_t max_idx       = 0;
+    bool     found_any     = false;
+    int      best_page     = -1;
+    uint32_t page_max_seq  = 0;
 
-    for (uint32_t i = 0; i < SENSOR_MAX_RECORDS; i++)
+    // Phase 1: scan first record of each page
+    for (uint32_t p = 0; p < 10; p++)
     {
         sensor_reading_t rec;
-        uint32_t addr = record_addr(i);
+        uint32_t first_idx = p * RECORDS_PER_PAGE;
+        uint32_t addr = record_addr(first_idx);
         err_code = nrf_fstorage_read(&m_sensor_fs, addr, &rec, sizeof(rec));
         if (err_code != NRF_SUCCESS) continue;
-
-        // Erased flash = 0xFFFFFFFF, skip empty slots
         if (rec.seq_num == 0xFFFFFFFF || rec.seq_num == 0) continue;
 
         found_any = true;
-        if (rec.seq_num > max_seq)
+        if (rec.seq_num > page_max_seq)
         {
-            max_seq = rec.seq_num;
-            max_idx = i;
+            page_max_seq = rec.seq_num;
+            best_page = (int)p;
         }
     }
 
     if (found_any)
     {
+        // Phase 2: scan all slots in the best page and the next page
+        // (the highest seq may be in the next page if it just wrapped)
+        for (int pp = 0; pp < 2; pp++)
+        {
+            int page = (best_page + pp) % 10;
+            for (uint32_t s = 0; s < RECORDS_PER_PAGE; s++)
+            {
+                uint32_t idx = page * RECORDS_PER_PAGE + s;
+                sensor_reading_t rec;
+                uint32_t addr = record_addr(idx);
+                err_code = nrf_fstorage_read(&m_sensor_fs, addr, &rec, sizeof(rec));
+                if (err_code != NRF_SUCCESS) continue;
+                if (rec.seq_num == 0xFFFFFFFF || rec.seq_num == 0) continue;
+
+                if (rec.seq_num > max_seq)
+                {
+                    max_seq = rec.seq_num;
+                    max_idx = idx;
+                }
+            }
+        }
+
         m_write_index = (max_idx + 1) % SENSOR_MAX_RECORDS;
         m_next_seq    = max_seq + 1;
         m_total_count = (max_seq >= SENSOR_MAX_RECORDS) ? SENSOR_MAX_RECORDS : max_seq;
@@ -789,13 +895,13 @@ static void flash_sensor_init(void)
     }
 }
 
-static void flash_sensor_store(float temp, float lux, float db)
+static void flash_sensor_store(int32_t temp_x10, int32_t lux_x100, int32_t db)
 {
     ret_code_t err_code;
 
     sensor_reading_t reading = {
-        .temp      = temp,
-        .lux       = lux,
+        .temp_x10  = temp_x10,
+        .lux_x100  = lux_x100,
         .db        = db,
         .seq_num   = m_next_seq,
         .timestamp = get_current_timestamp(),
@@ -806,21 +912,29 @@ static void flash_sensor_store(float temp, float lux, float db)
     uint32_t slot = m_write_index % RECORDS_PER_PAGE;
     uint32_t write_addr = record_addr(m_write_index);
 
-    // Erase the page when we start writing to a new page
+    // Store for async callback
+    m_pending_reading    = reading;
+    m_pending_write_addr = write_addr;
+
+    // Erase the page when we start writing to a new page (non-blocking)
     if (slot == 0)
     {
         m_flash_busy = true;
         uint32_t page_addr = FLASH_DATA_ADDR + (page * FLASH_PAGE_SIZE);
+        m_flash_state = FLASH_STATE_ERASING;
         err_code = nrf_fstorage_erase(&m_sensor_fs, page_addr, 1, NULL);
         APP_ERROR_CHECK(err_code);
-        wait_for_flash();
+        // Write will happen in callback after erase completes
     }
-
-    // Write the sensor reading
-    m_flash_busy = true;
-    err_code = nrf_fstorage_write(&m_sensor_fs, write_addr, &reading, sizeof(reading), NULL);
-    APP_ERROR_CHECK(err_code);
-    wait_for_flash();
+    else
+    {
+        // Write the sensor reading directly (non-blocking)
+        m_flash_busy = true;
+        m_flash_state = FLASH_STATE_WRITING;
+        err_code = nrf_fstorage_write(&m_sensor_fs, write_addr, &m_pending_reading,
+                                       sizeof(m_pending_reading), NULL);
+        APP_ERROR_CHECK(err_code);
+    }
 
     // Advance
     uint32_t prev_idx = m_write_index;
@@ -828,10 +942,10 @@ static void flash_sensor_store(float temp, float lux, float db)
     m_next_seq++;
     if (m_total_count < SENSOR_MAX_RECORDS) m_total_count++;
 
-    int32_t t_w = (int32_t)temp, t_f = (int32_t)((temp - (float)t_w) * 10.0f);
-    if (t_f < 0) t_f = -t_f;
+    int32_t t_w = temp_x10 / 10;
+    int32_t t_f = (temp_x10 >= 0) ? (temp_x10 % 10) : ((-temp_x10) % 10);
     NRF_LOG_INFO("Flash: stored #%d (idx=%d) T=%d.%d dB=%d",
-                 m_next_seq - 1, prev_idx, t_w, t_f, (int32_t)db);
+                 m_next_seq - 1, prev_idx, t_w, t_f, db);
 }
 
 static uint32_t flash_sensor_get_count(void)
@@ -937,6 +1051,12 @@ static void auth_timeout_handler(void * p_context)
     }
 }
 
+static void pdm_prewake_timer_handler(void * p_context)
+{
+    UNUSED_PARAMETER(p_context);
+    m_pdm_wake_pending = true;
+}
+
 static void sensor_timer_handler(void * p_context)
 {
     UNUSED_PARAMETER(p_context);
@@ -1011,6 +1131,11 @@ static void timers_init(void)
                                 auth_timeout_handler);
     APP_ERROR_CHECK(err_code);
 
+    err_code = app_timer_create(&m_pdm_prewake_timer_id,
+                                APP_TIMER_MODE_REPEATED,
+                                pdm_prewake_timer_handler);
+    APP_ERROR_CHECK(err_code);
+
     err_code = app_timer_create(&m_sensor_timer_id,
                                 APP_TIMER_MODE_REPEATED,
                                 sensor_timer_handler);
@@ -1080,7 +1205,8 @@ static void advertising_init(void)
     ble_advdata_t advdata;
     ble_advdata_t srdata;
 
-    ble_uuid_t adv_uuids[] = {{LBS_UUID_SERVICE, m_lbs.uuid_type}};
+    // Advertise the Auth Service UUID (primary custom service)
+    ble_uuid_t adv_uuids[] = {{AUTH_SERVICE_UUID, m_custom_uuid_type}};
 
     memset(&advdata, 0, sizeof(advdata));
     advdata.name_type          = BLE_ADVDATA_FULL_NAME;
@@ -1314,6 +1440,73 @@ static void sensor_service_init(void)
 }
 
 // ============================================================
+//                    BLE: Battery Service (BAS)
+// ============================================================
+
+static void battery_service_init(void)
+{
+    ret_code_t            err_code;
+    ble_uuid_t            ble_uuid;
+    ble_add_char_params_t add_char_params;
+
+    // Standard BLE Battery Service (UUID 0x180F)
+    BLE_UUID_BLE_ASSIGN(ble_uuid, BAS_SERVICE_UUID);
+
+    err_code = sd_ble_gatts_service_add(BLE_GATTS_SRVC_TYPE_PRIMARY,
+                                        &ble_uuid,
+                                        &m_bas_service_handle);
+    APP_ERROR_CHECK(err_code);
+
+    // Battery Level characteristic (UUID 0x2A19): read + notify, 1 byte (0-100%)
+    memset(&add_char_params, 0, sizeof(add_char_params));
+    add_char_params.uuid              = BAS_BATT_LEVEL_CHAR_UUID;
+    add_char_params.uuid_type         = BLE_UUID_TYPE_BLE;
+    add_char_params.max_len           = 1;
+    add_char_params.init_len          = 1;
+    add_char_params.char_props.read   = 1;
+    add_char_params.char_props.notify = 1;
+    add_char_params.read_access       = SEC_OPEN;
+    add_char_params.cccd_write_access = SEC_OPEN;
+
+    err_code = characteristic_add(m_bas_service_handle,
+                                  &add_char_params,
+                                  &m_bas_batt_level_handles);
+    APP_ERROR_CHECK(err_code);
+
+    NRF_LOG_INFO("Battery service initialized");
+}
+
+// Convert battery mV to percentage (linear mapping: 3000mV=0%, 4200mV=100%)
+static uint8_t battery_mv_to_percent(int32_t mv)
+{
+    if (mv <= 3000) return 0;
+    if (mv >= 4200) return 100;
+    return (uint8_t)((mv - 3000) * 100 / 1200);
+}
+
+static void battery_update_ble(void)
+{
+    if (m_conn_handle == BLE_CONN_HANDLE_INVALID) return;
+
+    uint8_t level = battery_mv_to_percent(m_batt_mv);
+
+    ble_gatts_value_t gatts_value;
+    memset(&gatts_value, 0, sizeof(gatts_value));
+    gatts_value.len     = 1;
+    gatts_value.p_value = &level;
+    sd_ble_gatts_value_set(m_conn_handle, m_bas_batt_level_handles.value_handle, &gatts_value);
+
+    uint16_t len = 1;
+    ble_gatts_hvx_params_t hvx = {0};
+    hvx.handle = m_bas_batt_level_handles.value_handle;
+    hvx.type   = BLE_GATT_HVX_NOTIFICATION;
+    hvx.p_len  = &len;
+    hvx.p_data = &level;
+    sd_ble_gatts_hvx(m_conn_handle, &hvx);
+}
+
+
+// ============================================================
 //                    BLE: Flash Data Service
 // ============================================================
 
@@ -1362,12 +1555,13 @@ static void flash_data_service_init(void)
                                   &m_flash_transfer_char_handles);
     APP_ERROR_CHECK(err_code);
 
-    // Record Data characteristic: notify, 20 bytes (sensor_reading_t)
+    // Record Data characteristic: notify, up to 240 bytes (batched sensor records)
     memset(&add_char_params, 0, sizeof(add_char_params));
     add_char_params.uuid              = FLASH_RECORD_CHAR_UUID;
     add_char_params.uuid_type         = m_custom_uuid_type;
-    add_char_params.max_len           = sizeof(sensor_reading_t);
+    add_char_params.max_len           = 12 * SENSOR_RECORD_SIZE;  // 240 bytes max batch
     add_char_params.init_len          = sizeof(sensor_reading_t);
+    add_char_params.is_var_len        = true;
     add_char_params.char_props.read   = 1;
     add_char_params.char_props.notify = 1;
     add_char_params.read_access       = SEC_OPEN;
@@ -1523,34 +1717,64 @@ static void flash_transfer_send_next(void)
         return;
     }
 
-    sensor_reading_t reading = {0};
-    if (!flash_sensor_read(m_flash_transfer_index, &reading))
+    // Get current effective MTU and calculate how many records fit
+    uint16_t eff_mtu = nrf_ble_gatt_eff_mtu_get(&m_gatt, m_conn_handle);
+    if (eff_mtu < 23) eff_mtu = 23;
+    uint16_t max_payload = eff_mtu - 3;  // ATT notification overhead
+    uint16_t records_per_pkt = max_payload / SENSOR_RECORD_SIZE;
+    if (records_per_pkt == 0) records_per_pkt = 1;
+
+    // Calculate how many records remain
+    uint32_t remaining = m_flash_transfer_count - m_flash_transfer_index;
+    if (remaining == 0)
+    {
+        m_flash_transfer_active = false;
+        NRF_LOG_INFO("Flash BLE: transfer done");
+        return;
+    }
+    uint16_t batch = (remaining < records_per_pkt) ? (uint16_t)remaining : records_per_pkt;
+
+    // Read batch into temporary buffer (max ~12 records at MTU 247)
+    uint8_t batch_buf[12 * SENSOR_RECORD_SIZE];  // 240 bytes max
+    if (batch > 12) batch = 12;
+
+    for (uint16_t i = 0; i < batch; i++)
+    {
+        sensor_reading_t reading = {0};
+        if (!flash_sensor_read(m_flash_transfer_index + i, &reading))
+        {
+            batch = i;
+            break;
+        }
+        memcpy(&batch_buf[i * SENSOR_RECORD_SIZE], &reading, SENSOR_RECORD_SIZE);
+    }
+
+    if (batch == 0)
     {
         m_flash_transfer_active = false;
         NRF_LOG_INFO("Flash BLE: transfer done");
         return;
     }
 
-    uint16_t len = sizeof(reading);
+    uint16_t len = batch * SENSOR_RECORD_SIZE;
     ble_gatts_hvx_params_t hvx = {0};
     hvx.handle = m_flash_record_char_handles.value_handle;
     hvx.type   = BLE_GATT_HVX_NOTIFICATION;
     hvx.p_len  = &len;
-    hvx.p_data = (uint8_t *)&reading;
+    hvx.p_data = batch_buf;
 
     ret_code_t err = sd_ble_gatts_hvx(m_conn_handle, &hvx);
     if (err == NRF_ERROR_RESOURCES)
     {
-        // TX buffer full, wait for BLE_GATTS_EVT_HVN_TX_COMPLETE
         m_flash_tx_ready = false;
         return;
     }
 
-    m_flash_transfer_index++;
+    m_flash_transfer_index += batch;
     if (m_flash_transfer_index >= m_flash_transfer_count)
     {
         m_flash_transfer_active = false;
-        NRF_LOG_INFO("Flash BLE: sent all %d records", m_flash_transfer_count);
+        NRF_LOG_INFO("Flash BLE: sent all %d records (%d per pkt)", m_flash_transfer_count, batch);
     }
 }
 
@@ -1616,22 +1840,22 @@ static void sensor_update_ble(uint16_t lux_value, uint8_t db_value, int16_t temp
 
 
 // ============================================================
-//                    BLE: LED Write Handler
+//                    BLE: LED Write Handler (LBS commented out)
 // ============================================================
 
-static void led_write_handler(uint16_t conn_handle, ble_lbs_t * p_lbs, uint8_t led_state)
-{
-    if (led_state)
-    {
-        bsp_board_led_on(LEDBUTTON_LED);
-        NRF_LOG_INFO("LED ON");
-    }
-    else
-    {
-        bsp_board_led_off(LEDBUTTON_LED);
-        NRF_LOG_INFO("LED OFF");
-    }
-}
+// static void led_write_handler(uint16_t conn_handle, ble_lbs_t * p_lbs, uint8_t led_state)
+// {
+//     if (led_state)
+//     {
+//         bsp_board_led_on(LEDBUTTON_LED);
+//         NRF_LOG_INFO("LED ON");
+//     }
+//     else
+//     {
+//         bsp_board_led_off(LEDBUTTON_LED);
+//         NRF_LOG_INFO("LED OFF");
+//     }
+// }
 
 
 // ============================================================
@@ -1641,19 +1865,21 @@ static void led_write_handler(uint16_t conn_handle, ble_lbs_t * p_lbs, uint8_t l
 static void services_init(void)
 {
     ret_code_t         err_code;
-    ble_lbs_init_t     init      = {0};
     nrf_ble_qwr_init_t qwr_init = {0};
 
     qwr_init.error_handler = nrf_qwr_error_handler;
     err_code = nrf_ble_qwr_init(&m_qwr, &qwr_init);
     APP_ERROR_CHECK(err_code);
 
-    init.led_write_handler = led_write_handler;
-    err_code = ble_lbs_init(&m_lbs, &init);
-    APP_ERROR_CHECK(err_code);
+    // LBS commented out: no physical button/LED on real PCB
+    // ble_lbs_init_t lbs_init = {0};
+    // lbs_init.led_write_handler = led_write_handler;
+    // err_code = ble_lbs_init(&m_lbs, &lbs_init);
+    // APP_ERROR_CHECK(err_code);
 
     auth_service_init();
     sensor_service_init();
+    battery_service_init();
     flash_data_service_init();
     vibrator_service_init();
 }
@@ -1727,8 +1953,6 @@ static void ble_evt_handler(ble_evt_t const * p_ble_evt, void * p_context)
             m_conn_handle = p_ble_evt->evt.gap_evt.conn_handle;
             err_code = nrf_ble_qwr_conn_handle_assign(&m_qwr, m_conn_handle);
             APP_ERROR_CHECK(err_code);
-            err_code = app_button_enable();
-            APP_ERROR_CHECK(err_code);
 
             // Stop fast-mode timer, stay connected as long as needed
             app_timer_stop(m_ble_active_timer_id);
@@ -1747,8 +1971,6 @@ static void ble_evt_handler(ble_evt_t const * p_ble_evt, void * p_context)
             bsp_board_led_off(CONNECTED_LED);
             m_conn_handle = BLE_CONN_HANDLE_INVALID;
             m_flash_transfer_active = false;
-            err_code = app_button_disable();
-            APP_ERROR_CHECK(err_code);
 
             app_timer_stop(m_auth_timer_id);
             m_authenticated = false;
@@ -1928,43 +2150,40 @@ static void ble_stack_init(void)
 
 
 // ============================================================
-//                    Button Handler
+//                    Button Handler (LBS commented out)
 // ============================================================
 
-static void button_event_handler(uint8_t pin_no, uint8_t button_action)
-{
-    ret_code_t err_code;
+// static void button_event_handler(uint8_t pin_no, uint8_t button_action)
+// {
+//     ret_code_t err_code;
+//     switch (pin_no)
+//     {
+//         case LEDBUTTON_BUTTON:
+//             NRF_LOG_INFO("Send button state change.");
+//             err_code = ble_lbs_on_button_change(m_conn_handle, &m_lbs, button_action);
+//             if (err_code != NRF_SUCCESS &&
+//                 err_code != BLE_ERROR_INVALID_CONN_HANDLE &&
+//                 err_code != NRF_ERROR_INVALID_STATE &&
+//                 err_code != BLE_ERROR_GATTS_SYS_ATTR_MISSING)
+//             {
+//                 APP_ERROR_CHECK(err_code);
+//             }
+//             break;
+//         default:
+//             APP_ERROR_HANDLER(pin_no);
+//             break;
+//     }
+// }
 
-    switch (pin_no)
-    {
-        case LEDBUTTON_BUTTON:
-            NRF_LOG_INFO("Send button state change.");
-            err_code = ble_lbs_on_button_change(m_conn_handle, &m_lbs, button_action);
-            if (err_code != NRF_SUCCESS &&
-                err_code != BLE_ERROR_INVALID_CONN_HANDLE &&
-                err_code != NRF_ERROR_INVALID_STATE &&
-                err_code != BLE_ERROR_GATTS_SYS_ATTR_MISSING)
-            {
-                APP_ERROR_CHECK(err_code);
-            }
-            break;
-
-        default:
-            APP_ERROR_HANDLER(pin_no);
-            break;
-    }
-}
-
-static void buttons_init(void)
-{
-    static app_button_cfg_t buttons[] =
-    {
-        {LEDBUTTON_BUTTON, false, BUTTON_PULL, button_event_handler}
-    };
-
-    APP_ERROR_CHECK(app_button_init(buttons, ARRAY_SIZE(buttons),
-                                    BUTTON_DETECTION_DELAY));
-}
+// static void buttons_init(void)
+// {
+//     static app_button_cfg_t buttons[] =
+//     {
+//         {LEDBUTTON_BUTTON, false, BUTTON_PULL, button_event_handler}
+//     };
+//     APP_ERROR_CHECK(app_button_init(buttons, ARRAY_SIZE(buttons),
+//                                     BUTTON_DETECTION_DELAY));
+// }
 
 
 // ============================================================
@@ -2001,10 +2220,8 @@ static void read_and_update_sensors(void)
     m_boot_seconds += 60;  // Track elapsed time (60s per reading)
 
     uint16_t lux_int = 0;
+    uint32_t lux_x100 = 0;
     uint8_t  db_val  = 0;
-    float    lux_f   = 0.0f;
-    float    temp_f  = 0.0f;
-    float    db_f    = 0.0f;
 
     // Read ambient light sensor
     if (apds9306_data_ready())
@@ -2012,18 +2229,15 @@ static void read_and_update_sensors(void)
         uint32_t als_raw;
         if (apds9306_read_als(&als_raw))
         {
-            lux_f = apds9306_get_lux(als_raw);
-            lux_int = (lux_f > 65535.0f) ? 65535 : (uint16_t)lux_f;
+            lux_x100 = apds9306_get_lux_x100(als_raw);
+            lux_int = (lux_x100 > 6553500UL) ? 65535 : (uint16_t)(lux_x100 / 100);
 
-            uint32_t lux_whole = (uint32_t)lux_f;
-            uint32_t lux_frac  = (uint32_t)((lux_f - (float)lux_whole) * 100.0f);
-            NRF_LOG_INFO("Light: %d.%02d lux", lux_whole, lux_frac);
+            NRF_LOG_INFO("Light: %d.%02d lux", lux_x100 / 100, lux_x100 % 100);
         }
     }
 
     // Compute dB from PDM microphone
     db_val = compute_db();
-    db_f = (float)db_val;
     NRF_LOG_INFO("Sound: %d dB (relative)", db_val);
 
     // Read MCP9700 temperature sensor on P0.29
@@ -2032,7 +2246,6 @@ static void read_and_update_sensors(void)
     int16_t adc_raw = adc_read_channel(ADC_CHANNEL_TEMP);
     int32_t mv = (adc_raw * 3600) / 1024;
     int32_t temp_c_x10 = (mv - 500);  // x10 to keep one decimal place
-    temp_f = (float)temp_c_x10 / 10.0f;
     int32_t temp_whole = temp_c_x10 / 10;
     int32_t temp_frac  = (temp_c_x10 >= 0) ? (temp_c_x10 % 10) : ((-temp_c_x10) % 10);
     NRF_LOG_INFO("Temp: %d.%d C (%d mV)", temp_whole, temp_frac, mv);
@@ -2040,8 +2253,8 @@ static void read_and_update_sensors(void)
     // Print last measured battery voltage (updated every 1 min by battery timer)
     NRF_LOG_INFO("Battery: %d.%02d V (%d mV)", m_batt_mv / 1000, (m_batt_mv % 1000) / 10, m_batt_mv);
 
-    // Store sensor readings to flash circular buffer (all floats)
-    flash_sensor_store(temp_f, lux_f, db_f);
+    // Store sensor readings to flash circular buffer (integer values)
+    flash_sensor_store(temp_c_x10, (int32_t)lux_x100, (int32_t)db_val);
     flash_data_update_count();
 
     // Update BLE characteristics and send notifications (temp in 0.1°C units)
@@ -2068,8 +2281,8 @@ int main(void)
     NRF_LOG_INFO(">> leds_init done"); NRF_LOG_FLUSH();
     timers_init();
     NRF_LOG_INFO(">> timers_init done"); NRF_LOG_FLUSH();
-    buttons_init();
-    NRF_LOG_INFO(">> buttons_init done"); NRF_LOG_FLUSH();
+    // buttons_init();  // LBS commented out
+    // NRF_LOG_INFO(">> buttons_init done"); NRF_LOG_FLUSH();
     power_management_init();
     NRF_LOG_INFO(">> power_mgmt done"); NRF_LOG_FLUSH();
 
@@ -2098,7 +2311,7 @@ int main(void)
 
     pdm_init_sensor();
     NRF_LOG_INFO(">> pdm done"); NRF_LOG_FLUSH();
-    nrfx_pdm_start();
+    // PDM starts on-demand before each sensor read (not continuous)
 
     gpio_int_init();
     NRF_LOG_INFO(">> gpio_int done"); NRF_LOG_FLUSH();
@@ -2122,8 +2335,12 @@ int main(void)
     // Start advertising in slow mode and timers
     NRF_LOG_INFO("Smart Charger started");
     advertising_start();  // Starts with slow interval (configured in advertising_init)
+    APP_ERROR_CHECK(app_timer_start(m_pdm_prewake_timer_id, PDM_PREWAKE_INTERVAL, NULL));
     APP_ERROR_CHECK(app_timer_start(m_sensor_timer_id, SENSOR_READ_INTERVAL, NULL));
     APP_ERROR_CHECK(app_timer_start(m_batt_timer_id, BATT_READ_INTERVAL, NULL));
+
+    // Do an initial PDM start for the first sensor read
+    nrfx_pdm_start();
 
     // Main loop
     for (;;)
@@ -2161,11 +2378,20 @@ int main(void)
         {
             m_batt_read_pending = false;
             battery_measure();
+            battery_update_ble();
+        }
+        if (m_pdm_wake_pending)
+        {
+            m_pdm_wake_pending = false;
+            nrfx_pdm_start();
+            NRF_LOG_DEBUG("PDM: started (pre-wake)");
         }
         if (m_sensor_read_pending)
         {
             m_sensor_read_pending = false;
             read_and_update_sensors();
+            nrfx_pdm_stop();
+            NRF_LOG_DEBUG("PDM: stopped (post-read)");
         }
         if (m_flash_transfer_active)
         {
