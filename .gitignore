@@ -1,28 +1,5 @@
 # Build folders
 _build/
-build/
-
-# Object files
-*.o
-*.d
-*.map
-
-# Binary outputs
-*.hex
-*.bin
-*.out
-*.elf
-
-# Temporary files
-*.log
-*.tmp
-
-# VS Code
-.vscode/
-
-# OS files
-.DS_Store
-Thumbs.db
 
 pca10040/
 pca10056/

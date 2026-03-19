@@ -1,0 +1,21 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "nRF52810 RTT",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "jlink",
+      "serverpath": "C:/Program Files/SEGGER/JLink_V914a/JLinkGDBServerCL.exe",
+      "device": "nRF52810_xxAA",
+      "interface": "swd",
+      "svdFile": "${env:SDK_ROOT}/modules/nrfx/mdk/nrf52810.svd",
+      "executable": "${workspaceFolder}/pca10040e/s112/armgcc/_build/nrf52810_xxaa.out",
+      "rttConfig": {
+        "enabled": true,
+        "address": "auto",
+        "decoders": [{ "port": 0, "type": "console" }]
+      }
+    }
+  ]
+}
