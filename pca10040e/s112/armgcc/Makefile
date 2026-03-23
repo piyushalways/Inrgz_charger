@@ -48,7 +48,7 @@ SRC_FILES += \
   $(SDK_ROOT)/modules/nrfx/drivers/src/prs/nrfx_prs.c \
   $(SDK_ROOT)/modules/nrfx/drivers/src/nrfx_uart.c \
   $(SDK_ROOT)/modules/nrfx/drivers/src/nrfx_uarte.c \
-  $(PROJ_DIR)/main.c \
+  $(PROJ_DIR)/src/main.c \
   $(PROJ_DIR)/src/ble_svc.c \
   $(PROJ_DIR)/src/sensors.c \
   $(PROJ_DIR)/src/flash.c \
@@ -181,7 +181,7 @@ INC_FOLDERS += \
   $(SDK_ROOT)/components/libraries/usbd \
   $(SDK_ROOT)/components/libraries/stack_guard \
   $(SDK_ROOT)/components/libraries/log/src \
-  $(PROJ_DIR)/config \
+  $(PROJ_DIR)/src/config \
   $(PROJ_DIR)/src \
 
 # Libraries common to all targets

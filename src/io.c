@@ -59,10 +59,6 @@ void io_init(void)
     nrf_gpio_cfg_output(PIN_BOOST_EN);
     nrf_gpio_pin_clear(PIN_BOOST_EN);
 
-    /* DEBUG: low */
-    nrf_gpio_cfg_output(PIN_DEBUG);
-    nrf_gpio_pin_clear(PIN_DEBUG);
-
     /* --- LEDs (active-low sink: clear = ON, set = OFF) ------------------- */
     nrf_gpio_cfg_output(PIN_LED_RED);
     nrf_gpio_pin_set(PIN_LED_RED);      /* OFF */
@@ -146,6 +142,7 @@ void io_boost_enable(bool en)
         nrf_gpio_pin_clear(PIN_BOOST_EN);
     }
     m_boost_active = en;
+    NRF_LOG_INFO("[IO] BOOST %s", en ? "ON" : "OFF");
 }
 
 bool io_boost_is_enabled(void)

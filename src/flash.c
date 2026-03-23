@@ -66,12 +66,18 @@ NRF_FSTORAGE_DEF(nrf_fstorage_t m_fs) =
     .end_addr    = FLASH_DATA_END_ADDR - 1u,
 };
 
-/* Wait for pending fstorage operations to complete */
-static void flash_wait(void)
+/* Wait for pending fstorage operations to complete (with timeout) */
+static bool flash_wait(void)
 {
+    uint32_t retries = 0u;
     while (nrf_fstorage_is_busy(&m_fs)) {
         (void)nrf_pwr_mgmt_run();
+        if (++retries > 1000u) {
+            NRF_LOG_ERROR("[FLASH] flash_wait timeout — giving up");
+            return false;
+        }
     }
+    return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -96,14 +102,16 @@ static void meta_erase_page(void)
     g_meta_slot = 0u;
 }
 
-/* Save current write_idx to metadata */
+/* Save write_idx + sync_idx packed into one 32-bit word:
+ * upper 16 bits = write_idx, lower 16 bits = sync_idx */
 static void meta_save(void)
 {
     if (g_meta_slot >= META_SLOTS_MAX) {
         /* Page full — erase and restart */
         meta_erase_page();
     }
-    meta_write(g_meta_slot, g_write_idx);
+    uint32_t packed = ((g_write_idx & 0xFFFFu) << 16u) | (g_sync_idx & 0xFFFFu);
+    meta_write(g_meta_slot, packed);
     g_meta_slot++;
 }
 
@@ -111,10 +119,11 @@ static void meta_save(void)
  * Scan functions
  * ---------------------------------------------------------------------- */
 
-/* Find last valid metadata entry → restores write_idx */
+/* Find last valid metadata entry → restores write_idx and sync_idx */
 static void meta_scan(void)
 {
     g_write_idx = 0u;
+    g_sync_idx  = 0u;
     g_meta_slot = 0u;
     for (uint32_t i = 0u; i < META_SLOTS_MAX; i++) {
         uint32_t val = meta_read(i);
@@ -122,7 +131,8 @@ static void meta_scan(void)
             g_meta_slot = i;
             return;
         }
-        g_write_idx = val;
+        g_write_idx = (val >> 16u) & 0xFFFFu;
+        g_sync_idx  = val & 0xFFFFu;
     }
     /* All slots used — wrap happened, erase */
     meta_erase_page();
@@ -151,9 +161,17 @@ static void data_scan(void)
 void flash_init(void)
 {
     APP_ERROR_CHECK(nrf_fstorage_init(&m_fs, &nrf_fstorage_sd, NULL));
-    meta_scan();
-    data_scan();
-    g_sync_idx = g_write_idx;  /* assume everything was synced before last boot */
+    meta_scan();   /* recovers both write_idx and sync_idx from packed metadata */
+
+    /* Validate recovered indices — corrupted metadata could give garbage */
+    if (g_write_idx >= FLASH_RECORD_COUNT_MAX || g_sync_idx >= FLASH_RECORD_COUNT_MAX) {
+        NRF_LOG_WARNING("[FLASH] metadata corrupted (write=%u sync=%u) — resetting",
+                        g_write_idx, g_sync_idx);
+        g_write_idx = 0u;
+        g_sync_idx  = 0u;
+    }
+
+    data_scan();   /* adjusts write_idx forward past any extra records */
     NRF_LOG_INFO("[FLASH] ---- init ----");
     NRF_LOG_INFO("[FLASH] write=%u (0x%08x)  sync=%u (0x%08x)  unsynced=%u",
                  g_write_idx, SLOT_ADDR(g_write_idx),
@@ -173,32 +191,41 @@ void flash_write_record(const sensor_record_t * p_rec)
     /* If this slot is the first on a page, erase the page first */
     if ((slot % FLASH_RECORDS_PER_PAGE) == 0u) {
         uint32_t page = PAGE_OF_SLOT(slot);
-
-        /* Don't erase a page that still has unsynced records */
         uint32_t page_start_slot = (page - FLASH_DATA_FIRST_PAGE) * FLASH_RECORDS_PER_PAGE;
-        bool protected = (g_sync_idx != g_write_idx);
-        if (!protected ||
-            page_start_slot == g_sync_idx % FLASH_RECORD_COUNT_MAX) {
-            /* Safe to erase */
-            APP_ERROR_CHECK(nrf_fstorage_erase(&m_fs, PAGE_ADDR(page), 1u, NULL));
-            flash_wait();
+        uint32_t page_end_slot   = page_start_slot + FLASH_RECORDS_PER_PAGE;
+
+        /* If sync_idx is on this page, those records are lost (buffer full) */
+        if (g_sync_idx >= page_start_slot && g_sync_idx < page_end_slot &&
+            g_sync_idx != g_write_idx) {
+            g_sync_idx = page_end_slot % FLASH_RECORD_COUNT_MAX;
+            NRF_LOG_WARNING("[FLASH] sync jumped to %u — old records lost (buffer full)",
+                            g_sync_idx);
         }
+
+        ret_code_t err = nrf_fstorage_erase(&m_fs, PAGE_ADDR(page), 1u, NULL);
+        if (err != NRF_SUCCESS) {
+            NRF_LOG_ERROR("[FLASH] erase failed 0x%08x page=%u — skipping write", err, page);
+            return;
+        }
+        flash_wait();
     }
 
     /* Write 8-byte record */
-    APP_ERROR_CHECK(nrf_fstorage_write(&m_fs, addr, p_rec,
-                                       FLASH_RECORD_SIZE, NULL));
-    /* Don't wait — write is queued; main loop will flush via nrf_pwr_mgmt_run */
+    ret_code_t err = nrf_fstorage_write(&m_fs, addr, p_rec,
+                                         FLASH_RECORD_SIZE, NULL);
+    if (err != NRF_SUCCESS) {
+        NRF_LOG_ERROR("[FLASH] write failed 0x%08x addr=0x%08x — skipping", err, addr);
+        return;  /* don't advance write_idx — retry at same slot next tick */
+    }
 
     /* Advance write pointer */
     g_write_idx = (slot + 1u) % FLASH_RECORD_COUNT_MAX;
-    NRF_LOG_DEBUG("[FLASH] wrote slot=%-4u addr=0x%08x  write->%u", slot, addr, g_write_idx);
+    NRF_LOG_INFO("[FLASH] wrote slot=%-4u addr=0x%08x  write=%u sync=%u unsynced=%u",
+                 slot, addr, g_write_idx, g_sync_idx, flash_record_count());
 
-    /* Save metadata every FLASH_RECORDS_PER_PAGE records to limit meta writes */
-    if ((g_write_idx % FLASH_RECORDS_PER_PAGE) == 0u) {
-        flash_wait();  /* ensure write finished before updating metadata */
-        meta_save();
-    }
+    /* Save metadata after every write — 85µs NVMC, 1024 slots = ~17h before page erase */
+    flash_wait();
+    meta_save();
 }
 
 /* -------------------------------------------------------------------------
@@ -259,7 +286,15 @@ void flash_send_next(void)
 
     for (uint32_t i = 0u; i < batch; i++) {
         uint32_t addr = SLOT_ADDR(g_tx_read_idx);
-        /* Read directly from flash (fstorage write is complete by now) */
+        const uint32_t * w = (const uint32_t *)addr;
+
+        /* Skip blank slots — data lost due to power loss before commit */
+        if (w[0] == 0xFFFFFFFFu && w[1] == 0xFFFFFFFFu) {
+            NRF_LOG_WARNING("[FLASH] skip blank slot %u", g_tx_read_idx);
+            g_tx_read_idx = (g_tx_read_idx + 1u) % FLASH_RECORD_COUNT_MAX;
+            continue;
+        }
+
         const uint8_t * p = (const uint8_t *)addr;
         for (uint32_t b = 0u; b < FLASH_RECORD_SIZE; b++) {
             tx_buf[tx_len++] = p[b];
@@ -267,5 +302,10 @@ void flash_send_next(void)
         g_tx_read_idx = (g_tx_read_idx + 1u) % FLASH_RECORD_COUNT_MAX;
     }
 
-    ble_svc_flash_notify_record(tx_buf, tx_len);
+    /* Only notify if we have actual data */
+    if (tx_len > 0u) {
+        NRF_LOG_INFO("[FLASH] TX %u bytes:", tx_len);
+        NRF_LOG_HEXDUMP_INFO(tx_buf, tx_len);
+        ble_svc_flash_notify_record(tx_buf, tx_len);
+    }
 }

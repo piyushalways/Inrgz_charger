@@ -4,7 +4,7 @@
 
 ## 1 — Module Architecture
 
-```mermaid
+```mermaidl
 graph LR
     ISR["ISR Context<br/>(GPIOTE / RTC1 / PDM)"]
     EVENTS["g_events<br/>nrf_atomic_u32_t"]
@@ -139,14 +139,14 @@ sequenceDiagram
     PHN ->> SD: request MTU=185, DLE=251
     SD ->> BLE: BLE_GATTC_EVT_EXCHANGE_MTU_RSP
 
-    alt PIN correct (6 zero bytes) within 30s
-        PHN ->> BLE: write Auth char [00 00 00 00 00 00]
+    alt PIN correct (3 zero bytes) within 30s
+        PHN ->> BLE: write Auth char [00 00 00]
         BLE ->> MAIN: app_on_ble_authenticated()
         MAIN ->> MAIN: state → SYS_AUTHENTICATED<br/>stop auth_timer
         MAIN ->> PHN: notify Status char
     else wrong PIN
-        PHN ->> BLE: write Auth char [xx xx xx xx xx xx]
-        BLE ->> BLE: NRF_LOG_WARNING Auth FAIL tried: xx...
+        PHN ->> BLE: write Auth char [xx xx xx]
+        BLE ->> BLE: NRF_LOG_WARNING Auth FAIL tried: xx xx xx
     else timeout (30s, no correct PIN)
         MAIN ->> MAIN: EVT_AUTH_TIMEOUT
         MAIN ->> SD: ble_svc_disconnect()
@@ -155,11 +155,11 @@ sequenceDiagram
     end
 
     alt phone requests flash transfer
-        PHN ->> BLE: write Transfer char
+        PHN ->> BLE: write 0x01 to Record char 0x152D
         BLE ->> MAIN: app_on_flash_transfer_start()
         MAIN ->> MAIN: state → SYS_FLASH_TRANSFER
         loop until all records sent
-            MAIN ->> PHN: notify Record char (batch)
+            MAIN ->> PHN: notify Record char (22 rec batch)
             PHN -->> MAIN: EVT_FLASH_TX (HVN_TX_COMPLETE)
         end
         MAIN ->> MAIN: state → SYS_AUTHENTICATED
@@ -173,22 +173,20 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     A(["flash_write_record called"]) --> B{First slot<br/>on this page?}
-    B -->|Yes| C{Unsynced records<br/>on that page?}
-    C -->|No — safe| D["nrf_fstorage_erase<br/>flash_wait until done"]
-    C -->|Yes — protected| E["Skip erase<br/>(data would be lost)"]
-    B -->|No| E
-    D --> F["nrf_fstorage_write 8 bytes<br/>(queued to SD — returns immediately)"]
-    E --> F
-    F --> G["g_write_idx++<br/>NRF_LOG_DEBUG wrote slot addr"]
-    G --> H{write_idx<br/>% 512 == 0?}
-    H -->|Yes page boundary| I["flash_wait until write committed<br/>meta_save write_idx to page 39"]
-    H -->|No| J(["return to main loop"])
-    I --> J
+    B -->|Yes| C{sync_idx on<br/>this page?}
+    C -->|Yes| D["sync_idx jumps forward<br/>old records lost — WARNING logged"]
+    C -->|No| E["safe to erase"]
+    D --> E
+    B -->|No| F
+    E --> E2["nrf_fstorage_erase<br/>if fails: skip write, return"]
+    E2 --> F["nrf_fstorage_write 8 bytes<br/>if fails: skip, retry next tick"]
+    F --> G["g_write_idx++<br/>wraps at 5120"]
+    G --> H["flash_wait — timeout 1000 iter<br/>meta_save packed write+sync to page 37"]
+    H --> I(["return to main loop"])
 
-    J --> K["sd_app_evt_wait<br/>(sleep)"]
-    K --> L["SoftDevice wakes<br/>commits fstorage queue"]
-    L --> M["fstorage_evt_handler<br/>log error if any"]
-    M --> N(["Data physically in flash"])
+    I --> J["sd_app_evt_wait<br/>(sleep)"]
+    J --> K["SoftDevice commits<br/>fstorage queue to flash"]
+    K --> L(["Data physically in flash"])
 ```
 
 ---

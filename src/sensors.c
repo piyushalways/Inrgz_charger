@@ -215,6 +215,7 @@ uint8_t sensors_batt_percent(void)
     uint16_t mv = saadc_read_batt_mv();
     if (mv <= BATT_EMPTY_MV) { return 0u; }
     if (mv >= BATT_FULL_MV)  { return 100u; }
-    return (uint8_t)((uint32_t)(mv - BATT_EMPTY_MV) * 100u
-                     / (BATT_FULL_MV - BATT_EMPTY_MV));
+    uint8_t raw = (uint8_t)((uint32_t)(mv - BATT_EMPTY_MV) * 100u
+                            / (BATT_FULL_MV - BATT_EMPTY_MV));
+    return (raw / 5u) * 5u;  /* round down to nearest 5% */
 }

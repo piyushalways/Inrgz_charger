@@ -4,7 +4,7 @@
 #include "app_util.h"
 
 /* Device identity */
-#define BLE_DEVICE_NAME             "DUSQ-Charger"
+#define BLE_DEVICE_NAME             "DUSQ_CHARGER"
 
 /* Advertising intervals */
 #define BLE_ADV_INTERVAL_SLOW       MSEC_TO_UNITS(2000, UNIT_0_625_MS)  /* 2 s */
@@ -37,26 +37,33 @@
 #define BLE_BASE_UUID               {{0x00, 0x00, 0x12, 0x12, 0xEF, 0xDE, 0x15, 0x23, \
                                        0x78, 0x5F, 0xEA, 0xBC, 0xD1, 0x23, 0x00, 0x00}}
 
-/* Service UUIDs (16-bit shorts within the custom base) */
+/* Service UUIDs (16-bit shorts within the custom base)
+ * Sequential: 0x1523–0x1533 */
+
+/* Auth Service */
 #define UUID_AUTH_SERVICE           0x1523u
 #define UUID_AUTH_CHAR              0x1524u
 
+/* Sensor Service */
 #define UUID_SENSOR_SERVICE         0x1525u
 #define UUID_LUX_CHAR               0x1526u
 #define UUID_DB_CHAR                0x1527u
-#define UUID_STATUS_CHAR            0x1530u  /* device status — 10 bytes packed */
+#define UUID_TEMP_CHAR              0x1528u
+#define UUID_STATUS_CHAR            0x1529u  /* debug status — 10 bytes packed */
 
-#define UUID_FLASH_SERVICE          0x1528u
-#define UUID_COUNT_CHAR             0x1529u
-#define UUID_TRANSFER_CHAR          0x152Au
-#define UUID_RECORD_CHAR            0x152Bu
-#define UUID_TIMESYNC_CHAR          0x152Cu
+/* Flash Data Service */
+#define UUID_FLASH_SERVICE          0x152Au
+#define UUID_COUNT_CHAR             0x152Bu
+/* 0x152C reserved (Transfer removed — merged into Record) */
+#define UUID_RECORD_CHAR            0x152Du
+#define UUID_TIMESYNC_CHAR          0x152Eu
 
-#define UUID_HAPTIC_SERVICE         0x152Du
-#define UUID_HAPTIC_CTL_CHAR        0x152Eu
-#define UUID_HAPTIC_STATUS_CHAR     0x152Fu
+/* Haptic Motor Service */
+#define UUID_HAPTIC_SERVICE         0x152Fu
+#define UUID_HAPTIC_CTL_CHAR        0x1530u
 #define UUID_HAPTIC_INTENSITY_CHAR  0x1531u
 #define UUID_HAPTIC_TIMER_CHAR      0x1532u
+#define UUID_HAPTIC_STATUS_CHAR     0x1533u
 
 /* Standard Battery Service (SIG) */
 #define UUID_BATT_SERVICE           0x180Fu

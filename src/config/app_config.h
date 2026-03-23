@@ -16,13 +16,13 @@ sys_state_t app_sys_state(void);
 
 /* Flash layout — nRF52810 (192 KB, 4 KB pages)
  * Pages 0–24  : SoftDevice S112
- * Pages 25–38 : Application code  (0x19000–0x26FFF, 56 KB)
- * Page  39    : Metadata           (0x27000–0x27FFF,  4 KB)
- * Pages 40–47 : Sensor data        (0x28000–0x2FFFF, 32 KB)
+ * Pages 25–36 : Application code  (0x19000–0x24FFF, 48 KB, ~35 KB used)
+ * Page  37    : Metadata           (0x25000–0x25FFF,  4 KB)
+ * Pages 38–47 : Sensor data        (0x26000–0x2FFFF, 40 KB, 5120 records)
  */
 #define FLASH_PAGE_SIZE             4096u
-#define FLASH_META_PAGE             39u
-#define FLASH_DATA_FIRST_PAGE       40u
+#define FLASH_META_PAGE             37u
+#define FLASH_DATA_FIRST_PAGE       38u
 #define FLASH_DATA_LAST_PAGE        47u
 #define FLASH_META_ADDR             (FLASH_META_PAGE       * FLASH_PAGE_SIZE)  /* 0x27000 */
 #define FLASH_DATA_START_ADDR       (FLASH_DATA_FIRST_PAGE * FLASH_PAGE_SIZE)  /* 0x28000 */
@@ -46,6 +46,11 @@ sys_state_t app_sys_state(void);
 /* WDT */
 #define WDT_TIMEOUT_MS              5000u
 
+/* Haptic buzz pattern (hardcoded defaults) */
+#define HAPTIC_BUZZ_DURATION_MS     2000u   /* 2 seconds per buzz */
+#define HAPTIC_BUZZ_PAUSE_MS        2000u   /* 2 seconds between buzzes */
+#define HAPTIC_BUZZ_COUNT           3u      /* 3 buzzes per alarm */
+
 /* Battery thresholds (mV) */
 #define BATT_FULL_MV                4200u
 #define BATT_EMPTY_MV               3300u
@@ -53,9 +58,9 @@ sys_state_t app_sys_state(void);
 #define BATT_CRITICAL_MV            3300u
 #define BATT_USB_CHARGING_THRESH_MV 4000u  /* below = charging, above = full */
 
-/* Authentication PIN (6 raw bytes: 0x00 0x00 0x00 0x00 0x00 0x00) */
-#define AUTH_PIN_LEN                6u
-static const uint8_t AUTH_PIN[AUTH_PIN_LEN] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+/* Authentication PIN (3 raw bytes: 0x00 0x00 0x00) */
+#define AUTH_PIN_LEN                3u
+static const uint8_t AUTH_PIN[AUTH_PIN_LEN] = {0x00, 0x00, 0x00};
 
 /* BLE bulk transfer */
 #define FLASH_TX_RECORDS_PER_PKT    22u     /* 22 * 8 = 176 bytes < 182 byte payload */

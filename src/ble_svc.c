@@ -38,6 +38,9 @@ extern void app_on_ble_disconnected(void);
 extern void app_on_flash_transfer_start(void);
 extern void app_on_flash_transfer_done(void);
 extern void app_on_time_sync(uint32_t epoch);
+extern void app_on_haptic_manual(bool on);
+extern void app_on_haptic_countdown(uint32_t duration_s);
+extern void app_on_haptic_cancel(void);
 
 /* -------------------------------------------------------------------------
  * Module state
@@ -67,15 +70,19 @@ static uint16_t m_haptic_svc_handle;
 static ble_gatts_char_handles_t m_auth_char_handles;
 static ble_gatts_char_handles_t m_lux_char_handles;
 static ble_gatts_char_handles_t m_db_char_handles;
+static ble_gatts_char_handles_t m_temp_char_handles;
 static ble_gatts_char_handles_t m_status_char_handles;
 static ble_gatts_char_handles_t m_count_char_handles;
-static ble_gatts_char_handles_t m_transfer_char_handles;
 static ble_gatts_char_handles_t m_record_char_handles;
 static ble_gatts_char_handles_t m_timesync_char_handles;
 static ble_gatts_char_handles_t m_haptic_ctl_handles;
 static ble_gatts_char_handles_t m_haptic_status_handles;
 static ble_gatts_char_handles_t m_haptic_intensity_handles;
 static ble_gatts_char_handles_t m_haptic_timer_handles;
+
+/* Haptic stored values */
+static uint8_t  m_haptic_intensity = 50u;    /* default 50% */
+static uint32_t m_haptic_duration_s = 0u;    /* seconds, 0 = no auto-stop */
 
 /* -------------------------------------------------------------------------
  * SDK modules
@@ -214,36 +221,36 @@ static void services_init(void)
                              PROP_W | PROP_N,
                              zero1, 1u, AUTH_PIN_LEN, &m_auth_char_handles));
 
-    /* --- Sensor Service -------------------------------------------------- */
+    /* --- Sensor Service (0x1525) ----------------------------------------- */
     svc_uuid.uuid = UUID_SENSOR_SERVICE;
     APP_ERROR_CHECK(sd_ble_gatts_service_add(BLE_GATTS_SRVC_TYPE_PRIMARY,
                                              &svc_uuid, &m_sensor_svc_handle));
     APP_ERROR_CHECK(char_add(m_sensor_svc_handle, UUID_LUX_CHAR,
-                             PROP_N,
+                             PROP_R | PROP_N,
                              zero2, 2u, 2u, &m_lux_char_handles));
     APP_ERROR_CHECK(char_add(m_sensor_svc_handle, UUID_DB_CHAR,
-                             PROP_N,
+                             PROP_R | PROP_N,
                              zero1, 1u, 1u, &m_db_char_handles));
+    APP_ERROR_CHECK(char_add(m_sensor_svc_handle, UUID_TEMP_CHAR,
+                             PROP_R | PROP_N,
+                             zero1, 1u, 1u, &m_temp_char_handles));
 
     static uint8_t status_init[10] = {0};
     APP_ERROR_CHECK(char_add(m_sensor_svc_handle, UUID_STATUS_CHAR,
                              PROP_R | PROP_N,
                              status_init, 10u, 10u, &m_status_char_handles));
 
-    /* --- Flash Service --------------------------------------------------- */
+    /* --- Flash Data Service (0x152A) ------------------------------------- */
     svc_uuid.uuid = UUID_FLASH_SERVICE;
     APP_ERROR_CHECK(sd_ble_gatts_service_add(BLE_GATTS_SRVC_TYPE_PRIMARY,
                                              &svc_uuid, &m_flash_svc_handle));
     APP_ERROR_CHECK(char_add(m_flash_svc_handle, UUID_COUNT_CHAR,
                              PROP_R,
                              zero2, 2u, 2u, &m_count_char_handles));
-    APP_ERROR_CHECK(char_add(m_flash_svc_handle, UUID_TRANSFER_CHAR,
-                             PROP_W,
-                             zero1, 1u, 1u, &m_transfer_char_handles));
 
     static uint8_t record_init[FLASH_TX_RECORDS_PER_PKT * FLASH_RECORD_SIZE];
     APP_ERROR_CHECK(char_add(m_flash_svc_handle, UUID_RECORD_CHAR,
-                             PROP_N,
+                             PROP_W | PROP_N,
                              record_init,
                              (uint16_t)sizeof(record_init),
                              (uint16_t)sizeof(record_init),
@@ -252,22 +259,22 @@ static void services_init(void)
                              PROP_W,
                              zero1, 1u, 4u, &m_timesync_char_handles));
 
-    /* --- Haptic Service -------------------------------------------------- */
+    /* --- Haptic Motor Service (0x152F) ----------------------------------- */
     svc_uuid.uuid = UUID_HAPTIC_SERVICE;
     APP_ERROR_CHECK(sd_ble_gatts_service_add(BLE_GATTS_SRVC_TYPE_PRIMARY,
                                              &svc_uuid, &m_haptic_svc_handle));
     APP_ERROR_CHECK(char_add(m_haptic_svc_handle, UUID_HAPTIC_CTL_CHAR,
                              PROP_W,
                              zero1, 1u, 1u, &m_haptic_ctl_handles));
-    APP_ERROR_CHECK(char_add(m_haptic_svc_handle, UUID_HAPTIC_STATUS_CHAR,
-                             PROP_R | PROP_N,
-                             zero1, 1u, 1u, &m_haptic_status_handles));
     APP_ERROR_CHECK(char_add(m_haptic_svc_handle, UUID_HAPTIC_INTENSITY_CHAR,
-                             PROP_W,
+                             PROP_R | PROP_W,
                              zero1, 1u, 1u, &m_haptic_intensity_handles));
     APP_ERROR_CHECK(char_add(m_haptic_svc_handle, UUID_HAPTIC_TIMER_CHAR,
                              PROP_W,
                              zero1, 1u, 4u, &m_haptic_timer_handles));
+    APP_ERROR_CHECK(char_add(m_haptic_svc_handle, UUID_HAPTIC_STATUS_CHAR,
+                             PROP_R | PROP_N,
+                             zero1, 1u, 1u, &m_haptic_status_handles));
 
     /* --- Battery Service (standard BAS) ---------------------------------- */
     ble_bas_init_t bas_init = {0};
@@ -364,13 +371,10 @@ static void on_write(ble_evt_t const * p_ble_evt)
             m_authenticated = true;
             app_on_ble_authenticated();
         } else {
-            NRF_LOG_WARNING("[BLE] Auth FAIL tried: %02x %02x %02x %02x %02x %02x BUT expected: 00 00 00 00 00 00",
+            NRF_LOG_WARNING("[BLE] Auth FAIL tried: %02x %02x %02x BUT expected: 00 00 00",
                 p_write->len>0u ? p_write->data[0] : 0xFFu,
                 p_write->len>1u ? p_write->data[1] : 0xFFu,
-                p_write->len>2u ? p_write->data[2] : 0xFFu,
-                p_write->len>3u ? p_write->data[3] : 0xFFu,
-                p_write->len>4u ? p_write->data[4] : 0xFFu,
-                p_write->len>5u ? p_write->data[5] : 0xFFu);
+                p_write->len>2u ? p_write->data[2] : 0xFFu);
         }
         return;
     }
@@ -385,24 +389,25 @@ static void on_write(ble_evt_t const * p_ble_evt)
         return;
     }
 
-    /* Transfer characteristic — start bulk transfer */
-    if (p_write->handle == m_transfer_char_handles.value_handle) {
+    /* Record characteristic — write 0x01 starts bulk transfer */
+    if (p_write->handle == m_record_char_handles.value_handle) {
         if (m_authenticated) {
             app_on_flash_transfer_start();
+            NRF_LOG_INFO("[BLE] Flash transfer triggered via Record char");
         }
         return;
     }
 
-    /* Haptic control — only when authenticated */
+    /* Haptic control — manual on/off, only when authenticated */
     if (p_write->handle == m_haptic_ctl_handles.value_handle) {
         if (m_authenticated && p_write->len >= 1u) {
             if (p_write->data[0] == 0x01u) {
-                /* Duration stored externally in haptic_timer write */
-                io_haptic_start(50u, 500u);
-                ble_svc_haptic_notify_status(1u);
+                app_on_haptic_cancel();  /* cancel any active countdown */
+                app_on_haptic_manual(true);
+                NRF_LOG_INFO("[BLE] Haptic manual ON intensity=%u%%", m_haptic_intensity);
             } else {
-                io_haptic_stop();
-                ble_svc_haptic_notify_status(0u);
+                app_on_haptic_manual(false);
+                NRF_LOG_INFO("[BLE] Haptic manual OFF");
             }
         }
         return;
@@ -410,14 +415,29 @@ static void on_write(ble_evt_t const * p_ble_evt)
 
     /* Haptic intensity */
     if (p_write->handle == m_haptic_intensity_handles.value_handle) {
-        /* Stored on stack; haptic_start will use it next time */
-        (void)p_write->data[0];
+        if (p_write->len >= 1u) {
+            m_haptic_intensity = p_write->data[0];
+            if (m_haptic_intensity > 100u) { m_haptic_intensity = 100u; }
+            NRF_LOG_INFO("[BLE] Haptic intensity set: %u%%", m_haptic_intensity);
+        }
         return;
     }
 
-    /* Haptic timer */
+    /* Haptic timer — countdown alarm, starts immediately on write */
     if (p_write->handle == m_haptic_timer_handles.value_handle) {
-        (void)p_write->data;
+        if (m_authenticated && p_write->len >= 4u) {
+            memcpy(&m_haptic_duration_s, p_write->data, 4u);
+            if (m_haptic_duration_s > 86400u) { m_haptic_duration_s = 86400u; }
+            if (m_haptic_duration_s > 0u) {
+                app_on_haptic_countdown(m_haptic_duration_s);
+                ble_svc_haptic_notify_status(2u);
+                NRF_LOG_INFO("[BLE] Haptic countdown START %u s", m_haptic_duration_s);
+            } else {
+                app_on_haptic_cancel();
+                ble_svc_haptic_notify_status(0u);
+                NRF_LOG_INFO("[BLE] Haptic countdown CANCELLED");
+            }
+        }
         return;
     }
 }
@@ -614,6 +634,9 @@ void ble_svc_notify_sensor(const sensor_record_t * p_rec, uint8_t batt_pct)
     notify_u8(m_db_char_handles.value_handle,
               m_db_char_handles.cccd_handle,
               p_rec->db);
+    notify_u8(m_temp_char_handles.value_handle,
+              m_temp_char_handles.cccd_handle,
+              (uint8_t)p_rec->temp);
     ble_bas_battery_level_update(&m_bas, batt_pct, m_conn_handle);
 }
 
@@ -650,9 +673,28 @@ void ble_svc_notify_status(void)
 void ble_svc_flash_notify_record(const uint8_t * p_data, uint16_t len)
 {
     if (m_conn_handle == BLE_CONN_HANDLE_INVALID) { return; }
-    notify_buf(m_record_char_handles.value_handle,
-               m_record_char_handles.cccd_handle,
-               p_data, len);
+    if (!notify_enabled(m_record_char_handles.cccd_handle)) {
+        NRF_LOG_WARNING("[BLE] Records CCCD not enabled — subscribe to 0x152D first");
+        return;
+    }
+    uint16_t l = len;
+    ble_gatts_hvx_params_t hvx = {
+        .handle = m_record_char_handles.value_handle,
+        .type   = BLE_GATT_HVX_NOTIFICATION,
+        .offset = 0,
+        .p_len  = &l,
+        .p_data = p_data,
+    };
+    (void)sd_ble_gatts_hvx(m_conn_handle, &hvx);
+}
+
+void ble_svc_update_flash_count(void)
+{
+    uint16_t count = (uint16_t)flash_record_count();
+    uint8_t buf[2] = { (uint8_t)(count), (uint8_t)(count >> 8u) };
+    ble_gatts_value_t val = { .len = 2u, .offset = 0, .p_value = buf };
+    (void)sd_ble_gatts_value_set(m_conn_handle,
+                                  m_count_char_handles.value_handle, &val);
 }
 
 void ble_svc_haptic_notify_status(uint8_t status)
@@ -660,6 +702,11 @@ void ble_svc_haptic_notify_status(uint8_t status)
     notify_u8(m_haptic_status_handles.value_handle,
               m_haptic_status_handles.cccd_handle,
               status);
+}
+
+uint8_t ble_svc_haptic_intensity(void)
+{
+    return m_haptic_intensity;
 }
 
 void ble_svc_bas_update(uint8_t pct)

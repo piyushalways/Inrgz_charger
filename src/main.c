@@ -58,6 +58,10 @@ APP_TIMER_DEF(m_led_off_timer);
 APP_TIMER_DEF(m_ble_adv_timer);
 APP_TIMER_DEF(m_boost_off_timer);
 
+/* Haptic buzz pattern state */
+static uint8_t  m_buzz_remaining = 0u;   /* buzzes left in current pattern */
+static bool     m_buzz_motor_on  = false; /* is motor currently on during pattern */
+
 static void sensor_timer_handler(void * ctx)     { (void)ctx; app_evt_set(EVT_SENSOR_TICK);     NRF_LOG_DEBUG("[TMR] sensor     TRIGGERED (60s)"); }
 static void mic_start_timer_handler(void * ctx)  { (void)ctx; app_evt_set(EVT_MIC_START);       NRF_LOG_DEBUG("[TMR] mic-pre    TRIGGERED (55s)"); }
 static void haptic_timer_handler(void * ctx)     { (void)ctx; app_evt_set(EVT_HAPTIC_TICK);     NRF_LOG_DEBUG("[TMR] haptic     TRIGGERED"); }
@@ -222,13 +226,15 @@ static void state_machine_process(uint32_t evts)
         sensor_record_t rec;
         sensors_read_all(&rec, app_timestamp_now());
         flash_write_record(&rec);
+        ble_svc_update_flash_count();
 
         if (g_sys_state == SYS_AUTHENTICATED || g_sys_state == SYS_FLASH_TRANSFER) {
             ble_svc_notify_sensor(&rec, sensors_batt_percent());
         }
 
-        NRF_LOG_INFO("[SM] Sensor: ts=%u temp=%d db=%u lux=%u",
-                     rec.timestamp, (int)rec.temp, rec.db, rec.lux);
+        NRF_LOG_INFO("[SM] Sensor: ts=%u temp=%d db=%u lux=%u batt=%u%%",
+                     rec.timestamp, (int)rec.temp, rec.db, rec.lux,
+                     sensors_batt_percent());
     }
 
     if (evts & EVT_MIC_DONE)
@@ -276,8 +282,39 @@ static void state_machine_process(uint32_t evts)
 
     if (evts & EVT_HAPTIC_TICK)
     {
-        io_haptic_stop();
-        ble_svc_haptic_notify_status(0);
+        if (m_buzz_remaining == 0u) {
+            /* Countdown just expired — begin buzz pattern */
+            m_buzz_remaining = HAPTIC_BUZZ_COUNT;
+            io_haptic_start(ble_svc_haptic_intensity(), 0u);
+            m_buzz_motor_on = true;
+            ble_svc_haptic_notify_status(1u);
+            APP_ERROR_CHECK(app_timer_start(m_haptic_timer,
+                            APP_TIMER_TICKS(HAPTIC_BUZZ_DURATION_MS), NULL));
+            NRF_LOG_INFO("[HAPTIC] buzz %u/%u ON", HAPTIC_BUZZ_COUNT - m_buzz_remaining + 1u, HAPTIC_BUZZ_COUNT);
+        } else if (m_buzz_motor_on) {
+            /* Buzz duration over — stop motor */
+            io_haptic_stop();
+            m_buzz_motor_on = false;
+            m_buzz_remaining--;
+            if (m_buzz_remaining > 0u) {
+                /* Start pause before next buzz */
+                APP_ERROR_CHECK(app_timer_start(m_haptic_timer,
+                                APP_TIMER_TICKS(HAPTIC_BUZZ_PAUSE_MS), NULL));
+                NRF_LOG_DEBUG("[HAPTIC] pause 2s");
+            } else {
+                /* All buzzes done */
+                ble_svc_haptic_notify_status(0u);
+                NRF_LOG_INFO("[HAPTIC] pattern done");
+            }
+        } else {
+            /* Pause over — start next buzz */
+            io_haptic_start(ble_svc_haptic_intensity(), 0u);
+            m_buzz_motor_on = true;
+            ble_svc_haptic_notify_status(1u);
+            APP_ERROR_CHECK(app_timer_start(m_haptic_timer,
+                            APP_TIMER_TICKS(HAPTIC_BUZZ_DURATION_MS), NULL));
+            NRF_LOG_INFO("[HAPTIC] buzz %u/%u ON", HAPTIC_BUZZ_COUNT - m_buzz_remaining + 1u, HAPTIC_BUZZ_COUNT);
+        }
     }
 }
 
@@ -299,6 +336,7 @@ void app_on_ble_authenticated(void)
     g_sys_state = SYS_AUTHENTICATED;
     app_timer_stop(m_auth_timer);
     ble_svc_notify_status();
+    ble_svc_update_flash_count();
     NRF_LOG_INFO("[SM] Auth OK -> SYS_AUTHENTICATED");
     app_evt_set(EVT_BLE_WRITE);
 }
@@ -306,6 +344,8 @@ void app_on_ble_authenticated(void)
 void app_on_flash_transfer_start(void)
 {
     g_sys_state = SYS_FLASH_TRANSFER;
+    flash_start_transfer(ble_svc_conn_handle());
+    flash_send_next();  /* kick first batch — HVN_TX_COMPLETE drives the rest */
     NRF_LOG_INFO("[SM] Flash transfer start");
 }
 
@@ -328,6 +368,38 @@ void app_on_time_sync(uint32_t epoch)
 {
     app_time_sync(epoch);
     NRF_LOG_INFO("[SM] Time synced: epoch=%u", epoch);
+}
+
+/* Forward declaration — used by app_on_haptic_manual */
+void app_on_haptic_cancel(void);
+
+void app_on_haptic_manual(bool on)
+{
+    app_on_haptic_cancel();
+    if (on) {
+        io_haptic_start(ble_svc_haptic_intensity(), 0u);
+        ble_svc_haptic_notify_status(1u);
+    } else {
+        io_haptic_stop();
+        ble_svc_haptic_notify_status(0u);
+    }
+}
+
+void app_on_haptic_countdown(uint32_t duration_s)
+{
+    app_on_haptic_cancel();
+    APP_ERROR_CHECK(app_timer_start(m_haptic_timer,
+                    APP_TIMER_TICKS(duration_s * 1000u), NULL));
+    NRF_LOG_INFO("[TMR] haptic countdown START %u s", duration_s);
+}
+
+void app_on_haptic_cancel(void)
+{
+    app_timer_stop(m_haptic_timer);
+    io_haptic_stop();
+    m_buzz_remaining = 0u;
+    m_buzz_motor_on  = false;
+    ble_svc_haptic_notify_status(0u);
 }
 
 sys_state_t app_sys_state(void)

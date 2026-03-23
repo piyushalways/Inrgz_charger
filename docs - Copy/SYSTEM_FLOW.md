@@ -190,19 +190,22 @@ SLOW ADV (2 s interval, unlimited)
 
 ## BLE Services & Characteristics
 
+Sequential UUIDs: 0x1523–0x1533. See [BLE_SERVICES.md](BLE_SERVICES.md) for full detail.
+
 | Service | UUID | Characteristic | UUID | Properties |
 |---|---|---|---|---|
-| **Auth** | 0x1523 | Auth PIN | 0x1524 | Write |
+| **Auth** | 0x1523 | Auth PIN | 0x1524 | Write+Notify |
 | **Sensor** | 0x1525 | Lux | 0x1526 | Read / Notify |
-| | | dB / Status | 0x1527 | Read / Notify |
-| **Flash** | 0x1528 | Record Count | 0x1529 | Read |
-| | | Transfer Start | 0x152A | Write |
-| | | Record Data | 0x152B | Notify |
-| | | Time Sync | 0x152C | Write |
-| **Haptic** | 0x152D | Control | 0x152E | Write |
-| | | Status | 0x152F | Notify |
-| | | Intensity | 0x1530 | Read / Write |
-| | | Duration | 0x1531 | Read / Write |
+| | | dB | 0x1527 | Read / Notify |
+| | | Temperature | 0x1528 | Read / Notify |
+| | | Status (debug) | 0x1529 | Read / Notify |
+| **Flash** | 0x152A | Count | 0x152B | Read |
+| | | Record | 0x152D | Write / Notify |
+| | | TimeSync | 0x152E | Write |
+| **Haptic** | 0x152F | Control | 0x1530 | Write |
+| | | Intensity | 0x1531 | Read / Write |
+| | | Timer (countdown) | 0x1532 | Write |
+| | | Status | 0x1533 | Read / Notify |
 | **Battery** | 0x180F | Battery Level | 0x2A19 | Read / Notify |
 
 ---
@@ -212,10 +215,11 @@ SLOW ADV (2 s interval, unlimited)
 ```
 nRF52810  192 KB Flash  (48 pages × 4 KB)
 
-  Pages  0–38   0x00000–0x26FFF   SoftDevice S112 + Application code
-  Page  39       0x27000–0x27FFF   Metadata   (nrfx_nvmc direct)
-  Pages 40–47   0x28000–0x2FFFF   Sensor records  (nrf_fstorage_sd async)
-                                    4096 slots × 8 bytes = 32 KB ring buffer
+  Pages  0–24   0x00000–0x18FFF   SoftDevice S112 (100 KB)
+  Pages 25–36   0x19000–0x24FFF   Application code (48 KB, ~35 KB used)
+  Page  37      0x25000–0x25FFF   Metadata   (nrfx_nvmc direct)
+  Pages 38–47   0x26000–0x2FFFF   Sensor records  (nrf_fstorage_sd async)
+                                    5120 slots × 8 bytes = 40 KB ring buffer
 
   Record layout (8 bytes, packed):
   ┌───────────────┬─────────┬────────┬──────────────┐
@@ -230,30 +234,41 @@ nRF52810  192 KB Flash  (48 pages × 4 KB)
 flash_write_record(rec)
   │
   ├── entering new 4 KB page? (slot % 512 == 0)
-  │     └── YES → nrfx_nvmc page erase (~21 ms)
+  │     ├── sync_idx on this page? → jump sync forward (data lost, logged)
+  │     └── nrf_fstorage_erase (async, wait for completion)
+  │         If erase fails → skip write, retry next tick
   │
-  ├── nrf_fstorage_sd write 8 bytes at slot address  (async, SD-safe)
+  ├── nrf_fstorage_write 8 bytes (async, SD-safe)
+  │     If write fails → skip, don't advance write_idx
   │
-  ├── write_idx++  (wraps at 4096)
+  ├── write_idx++  (wraps at 5120)
   │
-  └── write_idx % 512 == 0?
-        └── YES → save write_idx to metadata  (power-loss recovery)
+  └── flash_wait() + meta_save()  (every write — packed write_idx + sync_idx)
 ```
+
+### Metadata Format
+
+Each 4-byte word in page 37 packs both pointers:
+- Upper 16 bits: write_idx (0–5119)
+- Lower 16 bits: sync_idx (0–5119)
+
+Saved after every write. 1024 slots = ~17 hours before page erase.
 
 ### BLE Bulk Transfer
 
 ```
-Client writes to Transfer Start (0x152A)
+Phone writes 0x01 to Record char (0x152D)
   │
   └── flash_start_transfer(conn_handle)
+        ├── flash_send_next()  ← kicks first batch immediately
         │
-        └── loop via EVT_FLASH_TX:
+        └── loop via EVT_FLASH_TX (HVN_TX_COMPLETE):
               flash_send_next()
-                ├── read 22 records (176 bytes) from ring buffer
+                ├── read up to 22 records (176 bytes)
+                ├── skip blank slots (0xFF — power-loss gaps)
                 ├── ble_svc_flash_notify_record()
-                │     → wait BLE_GATTS_EVT_HVN_TX_COMPLETE before next
-                └── repeat until sync_counter == write_counter
-                      └── EVT_FLASH_DONE → update metadata, notify client
+                │     → wait HVN_TX_COMPLETE before next batch
+                └── remaining == 0 → sync_idx = write_idx → meta_save()
 ```
 
 ---

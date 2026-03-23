@@ -1,10 +1,10 @@
 /* Linker script for DUSQ Smart Charger — nRF52810 + S112
  *
  * Flash layout (192 KB total, 4 KB pages):
- *   0x00000–0x18FFF  SoftDevice S112      (pages  0–24,  100 KB)
- *   0x19000–0x26FFF  Application code     (pages 25–38,   56 KB)
- *   0x27000–0x27FFF  Flash metadata page  (page  39,      4 KB)
- *   0x28000–0x2FFFF  Sensor data buffer   (pages 40–47,  32 KB)
+ *   0x00000–0x18FFF  SoftDevice S112      (pages  0–24, 100 KB)
+ *   0x19000–0x24FFF  Application code     (pages 25–36,  48 KB)
+ *   0x25000–0x25FFF  Flash metadata page  (page  37,      4 KB)
+ *   0x26000–0x2FFFF  Sensor data buffer   (pages 38–47,  40 KB)
  */
 
 SEARCH_DIR(.)
@@ -12,13 +12,13 @@ GROUP(-lgcc -lc -lnosys)
 
 MEMORY
 {
-  FLASH (rx) : ORIGIN = 0x19000, LENGTH = 0x0E000   /* 56 KB app code, pages 25-38 */
+  FLASH (rx) : ORIGIN = 0x19000, LENGTH = 0x0C000   /* 48 KB app code, pages 25-36 */
   RAM (rwx) :  ORIGIN = 0x200023D8, LENGTH = 0x3C28  /* app RAM — SD requires 0x23D8 for GATTS 2048 + MTU 185 + VS UUID 5 */
 }
 
 /* Symbolic addresses for flash data regions (used by flash.c / app_config.h) */
-__flash_meta_addr  = 0x27000;
-__flash_data_start = 0x28000;
+__flash_meta_addr  = 0x25000;
+__flash_data_start = 0x26000;
 __flash_data_end   = 0x30000;
 
 SECTIONS
@@ -141,5 +141,5 @@ SECTIONS
 
 INCLUDE "nrf_common.ld"
 
-/* Safety assertion: app code must not overflow into metadata page at 0x27000 */
-ASSERT(__flash_meta_addr >= 0x27000, "Flash layout constants misconfigured")
+/* Safety assertion: app code must not overflow into metadata page at 0x25000 */
+ASSERT(__flash_meta_addr >= 0x25000, "Flash layout constants misconfigured")

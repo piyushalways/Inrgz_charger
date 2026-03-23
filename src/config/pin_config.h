@@ -10,15 +10,12 @@
 /* Haptic motor — PWM0 ch0 */
 #define PIN_HAPTIC_PWM      13
 
-/* Always-on probe enables (outputs held HIGH) */
+/* Always-on probe enables (outputs held HIGH at boot) */
 #define PIN_VBAT_EN         15
-#define PIN_VBUS_EN         16
+#define PIN_VBUS_EN         20
 
 /* Boost converter enable — HIGH = DUSQ device charging */
-#define PIN_BOOST_EN        17
-
-/* Debug GPIO — held LOW at boot */
-#define PIN_DEBUG           20
+#define PIN_BOOST_EN        11
 
 /* LED outputs (active-low sink: pin_clear = ON, pin_set = OFF) */
 #define PIN_LED_GREEN       22

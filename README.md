@@ -60,7 +60,7 @@ The firmware uses a **hybrid state machine** — 7 system states for communicati
 ### Phone connects (from slow or fast adv)
 
 1. GAP connection established.
-2. 30s authentication window — phone must write 6-digit PIN.
+2. 30s authentication window — phone must write 3-byte PIN {0x00, 0x00, 0x00}.
 3. Auth success → full access to all services.
 4. Auth fail / 30s timeout → disconnect → return to slow advertising (SYS_SLOW_ADV).
 
@@ -134,9 +134,8 @@ Lid open at any point → cancel timer, BOOST OFF immediately.
 | P0.08 | PDM mic data | PDM DIN | Mono, left-falling edge |
 | P0.13 | Haptic motor | PWM0 ch0 | 1 MHz base, top=100 |
 | P0.15 | VBAT probe enable | GPIO output | Always ON |
-| P0.16 | VBUS probe enable | GPIO output | Always ON |
-| P0.17 | Boost converter enable | GPIO output | HIGH=DUSQ device charging, LOW=off |
-| P0.20 | Debug | GPIO output | Held LOW at boot |
+| P0.20 | VBUS probe enable | GPIO output | Always ON |
+| P0.11 | Boost converter enable | GPIO output | HIGH=DUSQ device charging, LOW=off |
 | P0.22 | LED Green | GPIO output | Active-low (sink mode) |
 | P0.23 | LED Blue | GPIO output | Active-low (sink mode) |
 | P0.24 | LED Red | GPIO output | Active-low (sink mode) |
@@ -302,6 +301,8 @@ Lid open at any point → cancel timer, BOOST OFF immediately.
 
 ## Sensor data packet (8 bytes)
 
+For detailed sensor pipeline, signal processing, and timing, see [SENSOR_DATA.md](docs/SENSOR_DATA.md).
+
 ```c
 typedef struct __attribute__((packed)) {
     uint32_t timestamp;   // 4B — Unix epoch or boot seconds
@@ -319,7 +320,7 @@ The `timestamp` field in each record works in two modes:
 
 **Before phone sync**: timestamp is `boot_seconds` — seconds since power on, incremented by 60 each cycle. Starts at 0.
 
-**After phone sync**: the phone writes a Unix epoch (uint32_t) to the TimeSync characteristic (0x152C). The firmware stores this value along with the current `boot_seconds` at that moment. From then on:
+**After phone sync**: the phone writes a Unix epoch (uint32_t) to the TimeSync characteristic (0x152E). The firmware stores this value along with the current `boot_seconds` at that moment. From then on:
 
 ```
 timestamp = sync_epoch + (current_boot_seconds - boot_seconds_at_sync)
@@ -333,55 +334,43 @@ This keeps working for days until the next power cycle. After a reset, it falls 
 
 nRF52810 flash: 192KB total, 4KB per page (48 pages). Pages must be fully erased before rewriting.
 
-### Sensor data — circular buffer
+For detailed operation flow, error handling, and power-loss recovery, see [FLASH_OPERATION.md](docs/FLASH_OPERATION.md).
 
-Sensor records (8 bytes each) are stored in a circular buffer. 512 records fit in one 4KB page. The buffer wraps around — when it reaches the end, it goes back to the start and overwrites the oldest data.
+### Memory map
 
-### Metadata — dedicated page
+| Address | Page | Content |
+|---------|------|---------|
+| 0x00000–0x18FFF | 0–24 | SoftDevice S112 (100 KB) |
+| 0x19000–0x24FFF | 25–36 | Application code (48 KB, ~35 KB used) |
+| 0x25000–0x25FFF | 37 | Metadata — 1024 × 4B packed words |
+| 0x26000–0x2FFFF | 38–47 | Sensor data — 5120 × 8B records (40 KB) |
 
-One 4KB page is reserved for metadata. Each metadata entry is 4 bytes:
+### Circular buffer
 
-```c
-typedef struct __attribute__((packed)) {
-    uint8_t  version;         // metadata format version (current: 1)
-    uint16_t write_counter;   // where to write next
-    uint16_t sync_counter;    // up to where phone has synced
-} flash_metadata_t;           // 5 bytes per entry
-```
+- 10 data pages × 512 records/page = 5120 slots max
+- At 1 record/minute, fills in ~3.6 days
+- When full, wraps to start — oldest unsynced records are lost (sync_idx jumps forward)
 
-Metadata is written sequentially (rolling). Each 60s write appends a new 5-byte entry. One page holds ~819 entries (~13.5 hours). When full, erase the page and start fresh.
+### Metadata format
 
-On boot, scan this page to find the last valid entry:
-1. Walk forward until finding 0xFF (erased). Last non-0xFF entry is current.
-2. Validate: version must equal expected, write_counter and sync_counter must be within buffer bounds.
-3. If corrupted or no valid entry found → reset both counters to 0, erase all sensor pages.
+Each 4-byte word packs both pointers:
+- Upper 16 bits: `write_idx` (0–4095)
+- Lower 16 bits: `sync_idx` (0–4095)
 
-### How writing works
+Saved after every write. 1024 slots per page = ~17 hours before page erase and restart.
 
-Every 60s:
-1. Write sensor record at `write_counter` position.
-2. Move `write_counter` forward by one slot.
-3. If `write_counter` hits the start of a new page → erase that page first (see below).
-4. Save updated metadata.
+### Boot recovery
 
-### How sync works
+1. `meta_scan()` — find last non-blank word in page 39 → recover write_idx + sync_idx
+2. Bounds validation — if either index >= 4096, reset to 0
+3. `data_scan()` — scan forward from write_idx to find first blank slot (catches records written after last meta_save)
 
-Phone only downloads new data — from `sync_counter` to `write_counter`.
+### Error handling
 
-Example: sync is at slot 256, write is at slot 373 → send slots 256 to 372 → update sync to 373.
-
-### Page erase and sync protection
-
-Before erasing a page, check if `sync_counter` points to that page. If yes, move `sync_counter` to the start of the next page. Those unsynced records are lost — the phone app can detect the gap from timestamps.
-
-### Flash erase scheduling
-
-Flash page erase takes ~85ms and halts the CPU (unless using `nrf_fstorage_sd` which breaks it into partial erases). To avoid BLE disruption:
-
-- Use `nrf_fstorage` with SoftDevice backend for all flash operations (erase is split into safe chunks).
-- Prefer erasing during SYS_SLOW_ADV or SYS_FAST_ADV when no connection is active.
-- During SYS_CONNECTED or SYS_FLASH_TRANSFER, defer erase — keep writing to remaining slots on the current page and erase when connection drops.
-- Never erase during an active bulk transfer.
+- Write/erase failures: skip record, retry next tick (no crash)
+- `flash_wait()` timeout after 1000 iterations (prevents hang)
+- Blank slots during transfer: skipped with warning log
+- Buffer full wrap: force erase, sync_idx jumps forward, warning logged
 
 ---
 
@@ -442,38 +431,59 @@ The nRF52810 hardware watchdog is enabled at boot with a 5-second timeout. The m
 
 ## BLE services
 
-Base UUID: 23D1BCEA-5F78-2315-DEEF-1212-xxxx-0000
+Device Name: **DUSQ_CHARGER**
+Custom UUID Base: {23D1BCEA-5F78-2315-DEEF-1212-xxxx-0000}
+Sequential UUIDs: 0x1523–0x1533
 
-| Service | UUID | Characteristics |
-|---------|------|-----------------|
-| Auth | 0x1523 | Auth char (0x1524): W 6-byte ASCII |
-| Sensor | 0x1525 | Lux (0x1526): R+N u16, dB (0x1527): R+N u8, Status (0x152x): R+N 10B packed |
-| Flash Data | 0x1528 | Count (0x1529): R u32, Transfer (0x152A): W, Record (0x152B): N 8B, TimeSync (0x152C): W u32 |
-| Haptic | 0x152D | Control (0x152E), Intensity (0x1531), Timer (0x1532), Status (0x152F) |
-| Battery | 0x180F | Level (0x2A19): R+N u8 0-100% |
+### Service 1: Auth Service (UUID 0x1523)
 
-### Haptic motor service characteristics (0x152D)
+| Characteristic | UUID | Properties | Size | Format | Description |
+|----------------|------|------------|------|--------|-------------|
+| Auth | 0x1524 | Write, Notify | 3 bytes | raw bytes | PIN {0x00, 0x00, 0x00}. 30s timeout. |
 
-| Characteristic | UUID | Properties | Size | Type | Description |
-|----------------|------|------------|------|------|-------------|
-| Control | 0x152E | Write | 1 byte | uint8_t | 0=stop, 1=start at current intensity |
+### Service 2: Sensor Service (UUID 0x1525)
+
+| Characteristic | UUID | Properties | Size | Format | Description |
+|----------------|------|------------|------|--------|-------------|
+| Lux | 0x1526 | Read, Notify | 2 bytes | uint16_t LE | Ambient light (0–65535 lux) |
+| dB | 0x1527 | Read, Notify | 1 byte | uint8_t | Sound level (0–120 dB) |
+| Temperature | 0x1528 | Read, Notify | 1 byte | int8_t | Temperature in °C (-128 to +127) |
+| Status | 0x1529 | Read, Notify | 10 bytes | packed | System debug status (see below) |
+
+### Service 3: Battery Service (UUID 0x180F — Standard BLE)
+
+| Characteristic | UUID | Properties | Size | Format | Description |
+|----------------|------|------------|------|--------|-------------|
+| Battery Level | 0x2A19 | Read, Notify | 1 byte | uint8_t | Battery 0–100% (3.3V=0%, 4.2V=100%) |
+
+### Service 4: Flash Data Service (UUID 0x152A)
+
+| Characteristic | UUID | Properties | Size | Format | Description |
+|----------------|------|------------|------|--------|-------------|
+| Count | 0x152B | Read | 2 bytes | uint16_t LE | Unsynced record count (0–5120) |
+| Record | 0x152D | Write, Notify | up to 176B | N × 8B records | Write 0x01 to start bulk download. Batched sensor records via notify. |
+| TimeSync | 0x152E | Write | 4 bytes | uint32_t LE | Unix epoch from phone |
+
+### Service 5: Haptic Motor Service (UUID 0x152F)
+
+| Characteristic | UUID | Properties | Size | Format | Description |
+|----------------|------|------------|------|--------|-------------|
+| Control | 0x1530 | Write | 1 byte | uint8_t | Manual on/off. 0=off, 1=on immediately. |
 | Intensity | 0x1531 | Read, Write | 1 byte | uint8_t | 0–100 duty cycle %, default 50 |
-| Timer | 0x1532 | Write | 4 bytes | uint32_t LE | Countdown seconds (0=disable, max 86400) |
-| Status | 0x152F | Read, Notify | 1 byte | uint8_t | 0=stopped, 1=running, 2=timer active |
+| Timer | 0x1532 | Write | 4 bytes | uint32_t LE | Countdown alarm. Writing starts it. 0=cancel. Max 86400s. |
+| Status | 0x1533 | Read, Notify | 1 byte | uint8_t | 0=stopped, 1=on/buzzing, 2=countdown active |
 
-### Device status characteristic (10 bytes packed)
+### Device status characteristic — Status (0x1529), 10 bytes packed (for debugging)
 
 ```
 Byte 0: System state (SYS_INIT..SYS_ERROR)
-Byte 1: BLE state
-Byte 2: Battery state
-Byte 3: Hall (0/1)
-Byte 4: USB (0/1)
-Byte 5: Mic state
-Byte 6: Light state
-Byte 7: Temp ADC state | Batt ADC state (4 bits each)
-Byte 8: Flash state
-Byte 9: Haptic state
+Byte 1: USB connected (0/1)
+Byte 2: Boost enabled (0/1)
+Byte 3: Hall closed (0/1)
+Byte 4-5: Unsynced record count (uint16_t LE)
+Byte 6: Battery percent (0–100)
+Byte 7: Haptic active (0/1)
+Byte 8-9: Reserved
 ```
 
 ---
@@ -495,13 +505,16 @@ On connection, request MTU 185 using `nrf_ble_gatt`. Enable Data Length Extensio
 
 ### Flash transfer flow
 
-1. Phone writes to Transfer Control char → firmware starts bulk send.
-2. Firmware reads records from `sync_counter` to `write_counter`.
+1. Phone writes `0x01` to Record char (0x152D) → firmware starts bulk send.
+2. Firmware reads records from `sync_idx` to `write_idx`, skipping blank slots.
 3. Pack up to 22 records (176 bytes) into one notification.
 4. Send notification → wait for `BLE_GATTS_EVT_HVN_TX_COMPLETE` before sending next.
-5. After all records sent → update `sync_counter` → write metadata.
+5. After all records sent → `sync_idx = write_idx` → save metadata.
 
 No flooding — one notification in flight at a time. The TX complete event drives the next send.
+
+For detailed BLE service documentation, see [BLE_SERVICES.md](docs/BLE_SERVICES.md).
+For detailed flash operation flow, see [FLASH_OPERATION.md](docs/FLASH_OPERATION.md).
 
 ---
 
@@ -632,17 +645,26 @@ To prevent BLE drops during sensor/flash operations:
 ```
 dusq-charger-fw/
 ├── README.md
-├── config/
-│   ├── pin_config.h
-│   ├── ble_config.h
-│   ├── app_config.h
-│   └── sdk_config.h
+├── docs/
+│   ├── FLASH_OPERATION.md
+│   ├── SENSOR_DATA.md
+│   ├── BLE_SERVICES.md
+│   ├── DIAGRAMS.md
+│   ├── SYSTEM_FLOW.md
+│   └── TEST_PLAN.md
 ├── src/
 │   ├── main.c              (state machine, event loop, init)
-│   ├── ble.c/.h            (services, advertising, auth)
-│   ├── sensors.c/.h        (SAADC, TWI, PDM, 60s cycle, record packing)
+│   ├── config/
+│   │   ├── app_config.h    (timers, thresholds, auth PIN)
+│   │   ├── ble_config.h    (UUIDs, MTU, connection params)
+│   │   └── pin_config.h    (all pin assignments)
+│   ├── ble_svc.c/.h        (BLE services, advertising, auth)
+│   ├── sensors.c/.h        (SAADC, TWI, PDM, 60s cycle)
 │   ├── flash.c/.h          (circular buffer, metadata, sync)
-│   └── io.c/.h             (LED, haptic, hall, USB detection)
+│   └── io.c/.h             (LED, haptic, hall, USB, boost)
+├── pca10040e/s112/
+│   ├── config/sdk_config.h (nRF SDK module toggles)
+│   └── armgcc/Makefile
 └── linker/
     └── nrf52810_app.ld
 ```
