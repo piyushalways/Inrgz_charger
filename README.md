@@ -16,6 +16,7 @@ BLE peripheral firmware for the nRF52810 SoC using the S112 SoftDevice. Advertis
 | PDM CLK          | P0.07 | PDM        | T3902 microphone clock         |
 | PDM DATA         | P0.08 | PDM        | T3902 microphone data          |
 | PDM SELECT       | P0.06 | GPIO       | Driven LOW for L-channel mono  |
+| Haptic Motor     | P0.13 | GPIO       | BLE controlled (0x1240), active-high |
 
 ### Sensors
 
@@ -46,6 +47,7 @@ BLE peripheral firmware for the nRF52810 SoC using the S112 SoftDevice. Advertis
 | `0x1236` | Temperature | 1 B  | Read, Notify        | int8 — whole °C                              |
 | `0x1237` | Lux         | 2 B  | Read, Notify        | uint16 — actual lux / 2 (multiply by 2)      |
 | `0x1238` | Mic dB      | 1 B  | Read, Notify        | uint8 — 0–120 dB (relative)                  |
+| `0x1240` | Haptic Motor| 1 B  | Read, Write, Write No Rsp | 0x01=ON, 0x00=OFF — drives P0.13     |
 
 ### LED Control Commands
 

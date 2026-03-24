@@ -114,6 +114,8 @@ _build/nrf52810_xxaa/main.c.o: ../../../main.c \
  c:\nrf_sdk\modules\nrfx\hal\nrf_twi.h \
  c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_pdm.h \
  c:\nrf_sdk\modules\nrfx\hal\nrf_pdm.h \
+ c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_pwm.h \
+ c:\nrf_sdk\modules\nrfx\hal\nrf_pwm.h \
  c:\nrf_sdk\integration\nrfx\legacy\nrf_drv_saadc.h \
  c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_saadc.h \
  c:\nrf_sdk\modules\nrfx\hal\nrf_saadc.h \
@@ -248,6 +250,8 @@ c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_twi_twim.h:
 c:\nrf_sdk\modules\nrfx\hal\nrf_twi.h:
 c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_pdm.h:
 c:\nrf_sdk\modules\nrfx\hal\nrf_pdm.h:
+c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_pwm.h:
+c:\nrf_sdk\modules\nrfx\hal\nrf_pwm.h:
 c:\nrf_sdk\integration\nrfx\legacy\nrf_drv_saadc.h:
 c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_saadc.h:
 c:\nrf_sdk\modules\nrfx\hal\nrf_saadc.h:

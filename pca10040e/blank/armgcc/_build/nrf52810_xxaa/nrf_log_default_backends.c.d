@@ -76,7 +76,7 @@ _build/nrf52810_xxaa/nrf_log_default_backends.c.o: \
  c:\nrf_sdk\components\libraries\log\src\nrf_log_internal.h \
  c:\nrf_sdk\components\libraries\log\nrf_log_types.h \
  c:\nrf_sdk\components\libraries\util\nrf_assert.h \
- c:\nrf_sdk\components\libraries\log\nrf_log_backend_uart.h
+ c:\nrf_sdk\components\libraries\log\nrf_log_backend_rtt.h
 c:\nrf_sdk\components\libraries\util\sdk_common.h:
 c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\lib\gcc\arm-none-eabi\10.3.1\include\stdint.h:
 c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\arm-none-eabi\include\stdint.h:
@@ -154,4 +154,4 @@ c:\nrf_sdk\components\libraries\util\nordic_common.h:
 c:\nrf_sdk\components\libraries\log\src\nrf_log_internal.h:
 c:\nrf_sdk\components\libraries\log\nrf_log_types.h:
 c:\nrf_sdk\components\libraries\util\nrf_assert.h:
-c:\nrf_sdk\components\libraries\log\nrf_log_backend_uart.h:
+c:\nrf_sdk\components\libraries\log\nrf_log_backend_rtt.h:

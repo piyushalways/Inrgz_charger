@@ -18,6 +18,7 @@
 #include "nrf_pwr_mgmt.h"
 #include "nrfx_twi.h"
 #include "nrfx_pdm.h"
+#include "nrfx_pwm.h"
 #include "nrf_drv_saadc.h"
 #include "nrf_delay.h"
 
@@ -103,6 +104,19 @@
 #define CMD_LED3_OFF    0x30
 #define CMD_LED3_ON     0x31
 
+// Power profiling characteristic UUIDs
+#define PROF_LED1_CHAR_UUID     0x1239
+#define PROF_LED2_CHAR_UUID     0x123A
+#define PROF_LED3_CHAR_UUID     0x123B
+#define PROF_TEMP_CHAR_UUID     0x123C
+#define PROF_LIGHT_CHAR_UUID    0x123D
+#define PROF_MIC_CHAR_UUID      0x123E
+#define PROF_ALL_CHAR_UUID      0x123F
+#define GPIO_CTRL_CHAR_UUID     0x1240
+
+// GPIO control pin
+#define GPIO_CTRL_PIN           13
+
 
 NRF_BLE_GATT_DEF(m_gatt);
 NRF_BLE_QWR_DEF(m_qwr);
@@ -114,6 +128,21 @@ static ble_gatts_char_handles_t m_led_ctrl_handles;
 static ble_gatts_char_handles_t m_temp_char_handles;
 static ble_gatts_char_handles_t m_lux_char_handles;
 static ble_gatts_char_handles_t m_db_char_handles;
+
+// Power profiling characteristic handles
+static ble_gatts_char_handles_t m_prof_led1_handles;
+static ble_gatts_char_handles_t m_prof_led2_handles;
+static ble_gatts_char_handles_t m_prof_led3_handles;
+static ble_gatts_char_handles_t m_prof_temp_handles;
+static ble_gatts_char_handles_t m_prof_light_handles;
+static ble_gatts_char_handles_t m_prof_mic_handles;
+static ble_gatts_char_handles_t m_prof_all_handles;
+static ble_gatts_char_handles_t m_gpio_ctrl_handles;
+
+// Power profiling state flags
+static bool m_saadc_enabled = true;
+static bool m_light_enabled = true;
+static bool m_mic_enabled   = true;
 
 static uint8_t m_adv_handle = BLE_GAP_ADV_SET_HANDLE_NOT_SET;
 static uint8_t m_enc_advdata[BLE_GAP_ADV_SET_DATA_SIZE_MAX];
@@ -136,11 +165,51 @@ static ble_gap_adv_data_t m_adv_data =
 // Sensor driver instances
 static const nrfx_twi_t m_twi = NRFX_TWI_INSTANCE(0);
 
+// PWM for haptic motor on P0.13
+static nrfx_pwm_t m_pwm0 = NRFX_PWM_INSTANCE(0);
+
+// Haptic vibration pattern: ramp up → full → ramp down → off
+// Each step plays for (repeats+1) PWM periods. At 1MHz/100 top = 10kHz PWM,
+// repeats=99 → each step ≈ 10ms.  16 steps × 10ms = ~160ms per cycle.
+static nrf_pwm_values_common_t m_haptic_pattern[] = {
+    75,  // 25% (ramp up)
+    50,  // 50%
+    25,  // 75%
+    0,   // 100% (full)
+    0,   // 100%
+    0,   // 100%
+    0,   // 100%
+    0,   // 100%
+    0,   // 100%
+    0,   // 100%
+    25,  // 75% (ramp down)
+    50,  // 50%
+    75,  // 25%
+    100, // 0% (off — pause)
+    100, // 0%
+    100, // 0%
+};
+// Note: nRF PWM compare value = top - duty%, so 0 = 100% ON, 100 = OFF
+
+static nrf_pwm_sequence_t m_haptic_seq = {
+    .values.p_common = m_haptic_pattern,
+    .length          = sizeof(m_haptic_pattern) / sizeof(m_haptic_pattern[0]),
+    .repeats         = 99,   // each step held for 100 PWM cycles ≈ 10ms
+    .end_delay       = 0
+};
+
 // PDM double buffer
 static int16_t m_pdm_buffer[2][PDM_BUFFER_SIZE];
 static uint8_t m_pdm_buffer_idx = 0;
 static volatile int64_t  m_sound_sum_sq   = 0;
 static volatile uint32_t m_sound_buf_count = 0;
+static volatile uint32_t m_pdm_skip_count = 0;
+#define PDM_SKIP_BUFFERS 3
+static volatile int32_t  m_dbg_dc_offset  = 0;
+static volatile int16_t  m_dbg_sample0    = 0;
+static volatile int16_t  m_dbg_sample1    = 0;
+static volatile int16_t  m_dbg_sample2    = 0;
+static volatile int16_t  m_dbg_sample3    = 0;
 
 // Helper: LED on = pin LOW (active-low)
 static inline void led_on(uint32_t pin)  { nrf_gpio_pin_clear(pin); }
@@ -258,16 +327,38 @@ static void pdm_event_handler(nrfx_pdm_evt_t const * p_evt)
 {
     if (p_evt->buffer_released != NULL)
     {
+        // Skip first buffers to let PDM decimation filter settle
+        if (m_pdm_skip_count < PDM_SKIP_BUFFERS)
+        {
+            m_pdm_skip_count++;
+            goto next_buf;
+        }
+
         int16_t *buf = (int16_t *)p_evt->buffer_released;
+
+        // Remove DC offset (mean) before computing energy
+        int32_t sum = 0;
+        for (int i = 0; i < PDM_BUFFER_SIZE; i++)
+        {
+            sum += (int32_t)buf[i];
+        }
+        int32_t dc_offset = sum / PDM_BUFFER_SIZE;
+
         int64_t sum_sq = 0;
         for (int i = 0; i < PDM_BUFFER_SIZE; i++)
         {
-            int32_t s = (int32_t)buf[i];
+            int32_t s = (int32_t)buf[i] - dc_offset;
             sum_sq += s * s;
         }
         m_sound_sum_sq += sum_sq / PDM_BUFFER_SIZE;
         m_sound_buf_count++;
+        m_dbg_dc_offset = dc_offset;
+        m_dbg_sample0 = buf[0];
+        m_dbg_sample1 = buf[1];
+        m_dbg_sample2 = buf[2];
+        m_dbg_sample3 = buf[3];
     }
+    next_buf:
 
     if (p_evt->buffer_requested)
     {
@@ -364,6 +455,45 @@ static int16_t adc_read_channel(uint8_t channel)
         return 0;
     }
     return value;
+}
+
+
+// ============================================================
+//                    PWM Haptic Motor
+// ============================================================
+
+#define HAPTIC_PWM_TOP 100   // 100 steps → 1% resolution
+
+static void haptic_pwm_init(void)
+{
+    nrfx_pwm_config_t config = {
+        .output_pins  = { GPIO_CTRL_PIN,
+                          NRFX_PWM_PIN_NOT_USED,
+                          NRFX_PWM_PIN_NOT_USED,
+                          NRFX_PWM_PIN_NOT_USED },
+        .irq_priority = 6,
+        .base_clock   = NRF_PWM_CLK_1MHz,
+        .count_mode   = NRF_PWM_MODE_UP,
+        .top_value    = HAPTIC_PWM_TOP,
+        .load_mode    = NRF_PWM_LOAD_COMMON,
+        .step_mode    = NRF_PWM_STEP_AUTO
+    };
+
+    ret_code_t err_code = nrfx_pwm_init(&m_pwm0, &config, NULL);
+    APP_ERROR_CHECK(err_code);
+    NRF_LOG_INFO("PWM haptic init on P0.%d", GPIO_CTRL_PIN);
+}
+
+static void haptic_start(void)
+{
+    nrfx_pwm_simple_playback(&m_pwm0, &m_haptic_seq, 1,
+                              NRFX_PWM_FLAG_LOOP);
+}
+
+static void haptic_stop(void)
+{
+    nrfx_pwm_stop(&m_pwm0, false);
+    nrf_gpio_pin_clear(GPIO_CTRL_PIN);
 }
 
 
@@ -505,6 +635,130 @@ static void add_sensor_char(uint16_t uuid, uint8_t max_len,
 }
 
 
+// Add a read+write characteristic for power profiling (1 byte: 0x01=ON, 0x00=OFF)
+static void add_profile_char(uint16_t uuid, ble_gatts_char_handles_t *p_handles)
+{
+    ret_code_t err_code;
+    ble_gatts_char_md_t char_md;
+    ble_gatts_attr_t    attr;
+    ble_gatts_attr_md_t attr_md;
+    ble_uuid_t          char_uuid;
+
+    memset(&char_md, 0, sizeof(char_md));
+    char_md.char_props.read          = 1;
+    char_md.char_props.write         = 1;
+    char_md.char_props.write_wo_resp = 1;
+
+    memset(&attr_md, 0, sizeof(attr_md));
+    BLE_GAP_CONN_SEC_MODE_SET_OPEN(&attr_md.read_perm);
+    BLE_GAP_CONN_SEC_MODE_SET_OPEN(&attr_md.write_perm);
+    attr_md.vloc = BLE_GATTS_VLOC_STACK;
+
+    char_uuid.uuid = uuid;
+    char_uuid.type = BLE_UUID_TYPE_BLE;
+
+    uint8_t init_value = 0x01; // default: enabled
+
+    memset(&attr, 0, sizeof(attr));
+    attr.p_uuid    = &char_uuid;
+    attr.p_attr_md = &attr_md;
+    attr.init_len  = 1;
+    attr.init_offs = 0;
+    attr.max_len   = 1;
+    attr.p_value   = &init_value;
+
+    err_code = sd_ble_gatts_characteristic_add(m_service_handle,
+                                               &char_md,
+                                               &attr,
+                                               p_handles);
+    APP_ERROR_CHECK(err_code);
+}
+
+
+// ============================================================
+//                    Power Profiling Enable/Disable
+// ============================================================
+
+static void prof_saadc_disable(void)
+{
+    if (!m_saadc_enabled) return;
+    nrf_drv_saadc_uninit();
+    m_saadc_enabled = false;
+    NRF_LOG_INFO("PROF: SAADC disabled");
+}
+
+static void prof_saadc_enable(void)
+{
+    if (m_saadc_enabled) return;
+    adc_init();
+    m_saadc_enabled = true;
+    NRF_LOG_INFO("PROF: SAADC enabled");
+}
+
+static void prof_light_disable(void)
+{
+    if (!m_light_enabled) return;
+    nrfx_twi_enable(&m_twi);                       // re-enable to send standby command
+    apds9306_write_reg(APDS9306_MAIN_CTRL, 0x00);  // standby
+    nrfx_twi_uninit(&m_twi);
+    m_light_enabled = false;
+    NRF_LOG_INFO("PROF: Light disabled");
+}
+
+static void prof_light_enable(void)
+{
+    if (m_light_enabled) return;
+    twi_init();
+    apds9306_init();
+    nrfx_twi_disable(&m_twi);  // leave disabled between reads
+    m_light_enabled = true;
+    NRF_LOG_INFO("PROF: Light enabled");
+}
+
+static void prof_mic_disable(void)
+{
+    if (!m_mic_enabled) return;
+    nrfx_pdm_stop();    // safe to call even if already stopped
+    nrfx_pdm_uninit();
+    m_sound_sum_sq    = 0;
+    m_sound_buf_count = 0;
+    m_mic_enabled = false;
+    NRF_LOG_INFO("PROF: Mic disabled");
+}
+
+static void prof_mic_enable(void)
+{
+    if (m_mic_enabled) return;
+    nrf_gpio_cfg_output(PDM_SELECT_PIN);
+    nrf_gpio_pin_clear(PDM_SELECT_PIN);
+    pdm_init_sensor();
+    // PDM started on-demand inside sensor_timer_handler
+    m_mic_enabled = true;
+    NRF_LOG_INFO("PROF: Mic enabled");
+}
+
+static void prof_all_disable(void)
+{
+    led_off(LED_1_PIN);
+    led_off(LED_2_PIN);
+    led_off(LED_3_PIN);
+    app_timer_stop(m_sensor_timer);
+    prof_saadc_disable();
+    prof_light_disable();
+    prof_mic_disable();
+    NRF_LOG_INFO("PROF: ALL disabled");
+}
+
+static void prof_all_enable(void)
+{
+    prof_saadc_enable();
+    prof_light_enable();
+    prof_mic_enable();
+    app_timer_start(m_sensor_timer, SENSOR_READ_INTERVAL, NULL);
+    NRF_LOG_INFO("PROF: ALL enabled");
+}
+
+
 static void led_service_init(void)
 {
     ret_code_t    err_code;
@@ -556,6 +810,18 @@ static void led_service_init(void)
     add_sensor_char(TEMP_CHAR_UUID, 1, &m_temp_char_handles);  // int8 (°C)
     add_sensor_char(LUX_CHAR_UUID,  2, &m_lux_char_handles);   // uint16 (lux/2)
     add_sensor_char(DB_CHAR_UUID,   1, &m_db_char_handles);    // uint8 (dB)
+
+    // Power profiling characteristics (read+write, 0x01=ON, 0x00=OFF)
+    add_profile_char(PROF_LED1_CHAR_UUID,  &m_prof_led1_handles);
+    add_profile_char(PROF_LED2_CHAR_UUID,  &m_prof_led2_handles);
+    add_profile_char(PROF_LED3_CHAR_UUID,  &m_prof_led3_handles);
+    add_profile_char(PROF_TEMP_CHAR_UUID,  &m_prof_temp_handles);
+    add_profile_char(PROF_LIGHT_CHAR_UUID, &m_prof_light_handles);
+    add_profile_char(PROF_MIC_CHAR_UUID,   &m_prof_mic_handles);
+    add_profile_char(PROF_ALL_CHAR_UUID,   &m_prof_all_handles);
+
+    // GPIO control characteristic (write, 0x01=ON, 0x00=OFF for P0.13)
+    add_profile_char(GPIO_CTRL_CHAR_UUID, &m_gpio_ctrl_handles);
 }
 
 
@@ -688,31 +954,57 @@ static void sensor_notify(ble_gatts_char_handles_t *p_handles,
 
 static void sensor_timer_handler(void * p_context)
 {
-    // Read temperature (MCP9700T on P0.29)
-    // MCP9700: Vout = 500mV + 10mV/°C  =>  Ta = (Vout_mV - 500) / 10
-    int16_t adc_raw = adc_read_channel(ADC_CHANNEL_TEMP);
-    int32_t mv = (adc_raw * 3600) / 1024;
-    int8_t temp_c = (int8_t)((mv - 500) / 10);
-    NRF_LOG_INFO("Temp: %d C (%d mV)", temp_c, mv);
-
-    // Read light sensor (APDS-9306)
-    uint32_t lux_full = 0;
+    int8_t   temp_c  = 0;
     uint16_t lux_ble = 0;
-    if (apds9306_data_ready())
+    uint8_t  db_val  = 0;
+
+    // Read temperature (MCP9700T on P0.29)
+    if (m_saadc_enabled)
     {
-        uint32_t als_raw;
-        if (apds9306_read_als(&als_raw))
-        {
-            lux_full = apds9306_get_lux(als_raw);
-            uint32_t half = lux_full / 2;
-            lux_ble = (half > 65535) ? 65535 : (uint16_t)half;
-            NRF_LOG_INFO("Light: %d lux (raw: %d)", lux_full, als_raw);
-        }
+        int16_t adc_raw = adc_read_channel(ADC_CHANNEL_TEMP);
+        int32_t mv = (adc_raw * 3600) / 1024;
+        temp_c = (int8_t)((mv - 500) / 10);
+        NRF_LOG_INFO("Temp: %d C (%d mV)", temp_c, mv);
     }
 
-    // Compute dB from PDM (averaged over 10s)
-    uint8_t db_val = compute_db();
-    NRF_LOG_INFO("Sound: %d dB", db_val);
+    // Read light sensor (APDS-9306) — enable TWI only for the read
+    if (m_light_enabled)
+    {
+        nrfx_twi_enable(&m_twi);
+        if (apds9306_data_ready())
+        {
+            uint32_t als_raw;
+            if (apds9306_read_als(&als_raw))
+            {
+                uint32_t lux_full = apds9306_get_lux(als_raw);
+                uint32_t half = lux_full / 2;
+                lux_ble = (half > 65535) ? 65535 : (uint16_t)half;
+                NRF_LOG_INFO("Light: %d lux (raw: %d)", lux_full, als_raw);
+            }
+        }
+        nrfx_twi_disable(&m_twi);
+    }
+
+    // Start PDM, collect ~150ms of samples, compute dB, then stop
+    if (m_mic_enabled)
+    {
+        m_sound_sum_sq    = 0;
+        m_sound_buf_count = 0;
+        m_pdm_skip_count  = 0;
+        m_pdm_buffer_idx  = 0;
+        nrfx_pdm_start();
+        nrf_delay_ms(200);   // ~50ms settle + ~150ms measurement
+        db_val = compute_db();
+        nrfx_pdm_stop();
+        NRF_LOG_INFO("Sound: %d dB  dc=%d", db_val, m_dbg_dc_offset);
+        {
+            int16_t *raw = m_pdm_buffer[m_pdm_buffer_idx ^ 1];
+            NRF_LOG_INFO("PDM[0..7]: %d %d %d %d", raw[0], raw[1], raw[2], raw[3]);
+            NRF_LOG_INFO("PDM[4..7]: %d %d %d %d", raw[4], raw[5], raw[6], raw[7]);
+            NRF_LOG_INFO("PDM[8..11]: %d %d %d %d", raw[8], raw[9], raw[10], raw[11]);
+            NRF_LOG_INFO("PDM[12..15]: %d %d %d %d", raw[12], raw[13], raw[14], raw[15]);
+        }
+    }
 
     // Update BLE characteristics + notify
     sensor_notify(&m_temp_char_handles, (uint8_t *)&temp_c, 1);
@@ -741,6 +1033,7 @@ static void ble_evt_handler(ble_evt_t const * p_ble_evt, void * p_context)
         case BLE_GAP_EVT_DISCONNECTED:
             NRF_LOG_INFO("Disconnected");
             m_conn_handle = BLE_CONN_HANDLE_INVALID;
+            prof_all_enable();  // restore all peripherals
             led_off(LED_1_PIN);
             led_off(LED_2_PIN);
             led_off(LED_3_PIN);
@@ -785,9 +1078,33 @@ static void ble_evt_handler(ble_evt_t const * p_ble_evt, void * p_context)
         case BLE_GATTS_EVT_WRITE:
         {
             ble_gatts_evt_write_t const * p_evt_write = &p_ble_evt->evt.gatts_evt.params.write;
-            if (p_evt_write->handle == m_led_ctrl_handles.value_handle && p_evt_write->len == 1)
+            uint16_t handle = p_evt_write->handle;
+            if (handle == m_led_ctrl_handles.value_handle && p_evt_write->len == 1)
             {
                 led_ctrl_handle(p_evt_write->data[0]);
+            }
+            else if (p_evt_write->len == 1)
+            {
+                uint8_t val = p_evt_write->data[0];
+                if (handle == m_prof_led1_handles.value_handle)
+                    val ? led_on(LED_1_PIN) : led_off(LED_1_PIN);
+                else if (handle == m_prof_led2_handles.value_handle)
+                    val ? led_on(LED_2_PIN) : led_off(LED_2_PIN);
+                else if (handle == m_prof_led3_handles.value_handle)
+                    val ? led_on(LED_3_PIN) : led_off(LED_3_PIN);
+                else if (handle == m_prof_temp_handles.value_handle)
+                    val ? prof_saadc_enable() : prof_saadc_disable();
+                else if (handle == m_prof_light_handles.value_handle)
+                    val ? prof_light_enable() : prof_light_disable();
+                else if (handle == m_prof_mic_handles.value_handle)
+                    val ? prof_mic_enable() : prof_mic_disable();
+                else if (handle == m_prof_all_handles.value_handle)
+                    val ? prof_all_enable() : prof_all_disable();
+                else if (handle == m_gpio_ctrl_handles.value_handle)
+                {
+                    val ? haptic_start() : haptic_stop();
+                    NRF_LOG_INFO("Haptic %s", val ? "ON" : "OFF");
+                }
             }
         } break;
 
@@ -864,19 +1181,24 @@ int main(void)
     NRF_LOG_INFO("8-conn_params"); NRF_LOG_FLUSH();
     conn_params_init();
 
+    // PWM haptic motor on P0.13
+    haptic_pwm_init();
+
     // Initialize sensor hardware
     NRF_LOG_INFO("9-sensors"); NRF_LOG_FLUSH();
     adc_init();
     twi_init();
     apds9306_init();
 
+    // TWI is left disabled between reads — APDS9306 measures autonomously
+    nrfx_twi_disable(&m_twi);
+
     // PDM mic: drive SELECT low for L-channel mono
     nrf_gpio_cfg_output(PDM_SELECT_PIN);
     nrf_gpio_pin_clear(PDM_SELECT_PIN);
     pdm_init_sensor();
 
-    // Start PDM capture (runs continuously, dB averaged every 10s)
-    nrfx_pdm_start();
+    // PDM started on-demand inside sensor_timer_handler to save power
 
     // Start 10s sensor read timer
     ret_code_t err_code;
