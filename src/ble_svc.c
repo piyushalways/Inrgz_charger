@@ -402,7 +402,6 @@ static void on_write(ble_evt_t const * p_ble_evt)
     if (p_write->handle == m_haptic_ctl_handles.value_handle) {
         if (m_authenticated && p_write->len >= 1u) {
             if (p_write->data[0] == 0x01u) {
-                app_on_haptic_cancel();  /* cancel any active countdown */
                 app_on_haptic_manual(true);
                 NRF_LOG_INFO("[BLE] Haptic manual ON intensity=%u%%", m_haptic_intensity);
             } else {
@@ -418,6 +417,7 @@ static void on_write(ble_evt_t const * p_ble_evt)
         if (p_write->len >= 1u) {
             m_haptic_intensity = p_write->data[0];
             if (m_haptic_intensity > 100u) { m_haptic_intensity = 100u; }
+            io_haptic_set_intensity(m_haptic_intensity);
             NRF_LOG_INFO("[BLE] Haptic intensity set: %u%%", m_haptic_intensity);
         }
         return;

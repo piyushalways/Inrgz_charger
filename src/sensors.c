@@ -61,10 +61,13 @@ static uint16_t saadc_read_batt_mv(void)
 {
     nrf_saadc_value_t code = 0;
     if (nrfx_saadc_sample_convert(1, &code) != NRFX_SUCCESS) {
+        NRF_LOG_ERROR("[BATT] SAADC read failed");
         return 0u;
     }
-    /* 2:1 divider — actual battery voltage is twice the measured pin voltage */
-    return (uint16_t)(code_to_mv(code) * 2);
+    int32_t pin_mv = code_to_mv(code);
+    uint16_t batt_mv = (uint16_t)(pin_mv * 2);
+    NRF_LOG_INFO("[BATT] code=%d pin=%d mV batt=%u mV", code, pin_mv, batt_mv);
+    return batt_mv;
 }
 
 /* -------------------------------------------------------------------------

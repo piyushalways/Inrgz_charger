@@ -19,5 +19,6 @@ bool io_hall_is_closed(void);
 bool io_usb_is_connected(void);
 void io_haptic_start(uint8_t intensity_pct, uint32_t duration_ms);
 void io_haptic_stop(void);
+void io_haptic_set_intensity(uint8_t intensity_pct);
 
 #endif /* IO_H */

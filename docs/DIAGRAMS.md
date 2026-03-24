@@ -4,7 +4,7 @@
 
 ## 1 — Module Architecture
 
-```mermaidl
+```mermaid
 graph LR
     ISR["ISR Context<br/>(GPIOTE / RTC1 / PDM)"]
     EVENTS["g_events<br/>nrf_atomic_u32_t"]

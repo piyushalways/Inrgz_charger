@@ -212,7 +212,7 @@ Using nRF Connect, verify all 5 services after connection:
 
 | # | Action | Expected RTT | Pass |
 |---|--------|-------------|------|
-| 8.1 | Authenticate, write 4-byte Unix epoch (e.g. `0x67DA4100` LE for approx 2025-03-19) to TimeSync char 0x152C | `[BLE] TimeSync epoch=1742585088` | ☐ |
+| 8.1 | Authenticate, write 4-byte Unix epoch (e.g. `0x67DA4100` LE for approx 2025-03-19) to TimeSync char 0x152E | `[BLE] TimeSync epoch=1742585088` | ☐ |
 | 8.2 | Check next sensor record | Timestamp uses synced epoch, not boot-relative counter | ☐ |
 
 ---

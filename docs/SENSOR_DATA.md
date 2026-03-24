@@ -27,14 +27,14 @@ typedef struct __attribute__((packed)) {
 ### Raw bytes example
 
 ```
-3C 00 00 00 69 42 FF FF
+3C 00 00 00 1A 28 72 01
 ├─────────┤ ├┤ ├┤ ├───┤
 timestamp  temp dB  lux
 
 timestamp = 0x0000003C = 60 (boot_seconds)
-temp      = 0x69 = 105 (°C — error: MCP9700 probe issue)
-dB        = 0x42 = 66
-lux       = 0xFFFF = 65535 (error: APDS9306 not responding)
+temp      = 0x1A = 26°C (room temperature)
+dB        = 0x28 = 40 (normal room noise)
+lux       = 0x0172 = 370 (indoor lighting)
 ```
 
 ### Error markers

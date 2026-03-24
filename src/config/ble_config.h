@@ -54,7 +54,6 @@
 /* Flash Data Service */
 #define UUID_FLASH_SERVICE          0x152Au
 #define UUID_COUNT_CHAR             0x152Bu
-/* 0x152C reserved (Transfer removed — merged into Record) */
 #define UUID_RECORD_CHAR            0x152Du
 #define UUID_TIMESYNC_CHAR          0x152Eu
 

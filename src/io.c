@@ -13,8 +13,9 @@
  * ---------------------------------------------------------------------- */
 static nrfx_pwm_t m_pwm = NRFX_PWM_INSTANCE(0);
 
-/* Single common-mode duty-cycle value (MSB = 0 → normal polarity).
- * top_value = 100, so value 0–100 maps directly to 0–100% duty. */
+/* Single common-mode duty-cycle value.
+ * nRF PWM is active-low: compare = TOP - duty.
+ * top_value = 100, so compare 0 = always HIGH, compare 100 = always LOW. */
 static nrf_pwm_values_common_t m_pwm_duty;
 
 static const nrf_pwm_sequence_t m_pwm_seq = {
@@ -172,19 +173,31 @@ void io_haptic_start(uint8_t intensity_pct, uint32_t duration_ms)
 {
     (void)duration_ms;  /* duration managed by m_haptic_timer in main.c */
 
-    /* Clamp to 1–100 (0 = effectively off, skip) */
     if (intensity_pct == 0u) {
+        io_haptic_stop();
         return;
     }
     if (intensity_pct > 100u) {
         intensity_pct = 100u;
     }
 
-    m_pwm_duty = (nrf_pwm_values_common_t)intensity_pct;
+    /* nRF PWM active-low default: compare = TOP - duty
+     * duty=100 → compare=0   → pin always HIGH → 3.0V
+     * duty=50  → compare=50  → pin 50% HIGH    → 1.5V */
+    m_pwm_duty = (nrf_pwm_values_common_t)(100u - intensity_pct);
     nrfx_pwm_simple_playback(&m_pwm, &m_pwm_seq, 1, NRFX_PWM_FLAG_LOOP);
+    NRF_LOG_INFO("[IO] Haptic START %u%%", intensity_pct);
 }
 
 void io_haptic_stop(void)
 {
     nrfx_pwm_stop(&m_pwm, false);
+    nrf_gpio_pin_clear(PIN_HAPTIC_PWM);  /* force pin LOW after stop */
+    NRF_LOG_INFO("[IO] Haptic STOP");
+}
+
+void io_haptic_set_intensity(uint8_t intensity_pct)
+{
+    if (intensity_pct > 100u) { intensity_pct = 100u; }
+    m_pwm_duty = (nrf_pwm_values_common_t)(100u - intensity_pct);
 }

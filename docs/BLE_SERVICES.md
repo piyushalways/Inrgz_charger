@@ -81,7 +81,6 @@ Status is updated and notified on:
 | Characteristic | UUID | Properties | Size | Format | Description |
 |----------------|------|------------|------|--------|-------------|
 | Count | 0x152B | Read | 2 bytes | uint16_t LE | Unsynced records (0–5120) |
-| *(0x152C reserved — Transfer merged into Record)* | | | | | |
 | Record | 0x152D | Write, Notify | up to 176B | N × 8B | Write 0x01 to start transfer. Data via notify. |
 | TimeSync | 0x152E | Write | 4 bytes | uint32_t LE | Unix epoch from phone |
 
