@@ -95,24 +95,39 @@ P0.26 (SDA) / P0.27 (SCL) → TWI0 400kHz → APDS9306 addr 0x52
 - If TWI NACK (error 0x8201): returns 0xFFFF
 - Conversion time: ~2ms (dominated by TWI transfer)
 
-### 4. Sound Level — PDM Microphone
+### 4. Sound Level — T3902 PDM Microphone (calibrated dB SPL)
 
 ```
-P0.07 (CLK) / P0.08 (DIN) → PDM peripheral → 512 × int16 samples
+P0.06 (SELECT=LOW) → RIGHT channel
+P0.07 (CLK) / P0.08 (DIN) → PDM peripheral
 
-  Step 1: DC offset removal
-    dc = sum(all samples) / 512
+  Config: MONO, LEFTFALLING edge, 1.032 MHz clock, +20 dB gain (0x50)
+  Double buffer: 2 × 256 samples, skip first 3 buffers (48ms warmup)
+
+  Step 1: DC offset removal (T3902 has ~3% DC bias)
+    dc = sum(all 256 samples) / 256
 
   Step 2: Mean Absolute Value of AC component
-    mav = sum(|sample - dc|) / 512
+    mav = sum(|sample - dc|) / 256
 
-  Step 3: Log scale (6 dB per octave)
+  Step 3: Calibrated dB SPL
+    Calibration: T3902 sensitivity = -26 dB FS @ 94 dB SPL
+    At +20 dB gain: SPL offset = 94 - 6 × log2(MAV_ref) = 16
     if mav == 0 → dB = 0
     log2_val = 31 - __builtin_clz(mav)
-    dB = log2_val × 6
+    dB SPL = log2_val × 6 + 16
+    clamped to 120 max
 
-  Output: uint8_t (0–84 dB typical range, 0 = silence)
+  Output: uint8_t (0–120 dB SPL)
 ```
+
+| Environment | Expected dB SPL |
+|-------------|----------------|
+| Silence | 0 |
+| Quiet room | 28–34 |
+| Normal speech | 52–64 |
+| Loud clap | 70–82 |
+| Very loud | 84–100+ |
 
 ### Timing within the 60s cycle
 
@@ -121,10 +136,9 @@ t=0s:   Sensor timer fires (EVT_SENSOR_TICK from previous cycle)
         All sensors read, record packed and written to flash
 
 t=55s:  Mic pre-start timer fires (EVT_MIC_START)
-        PDM peripheral enabled, starts filling 512-sample buffer
-
-t=55s–60s: PDM ISR fills buffer in background
-           When full → compute_db → store dB in m_pdm_db
+        PDM peripheral enabled, starts filling double buffers
+        First 3 buffers discarded (48ms decimation filter warmup)
+        Buffer 4 → compute_db → store dB in m_pdm_db → PDM stopped
 
 t=60s:  Sensor timer fires again (EVT_SENSOR_TICK)
         Read temp, batt, lux (fast)

@@ -3,9 +3,10 @@
 
 #include "nrf_saadc.h"
 
-/* PDM microphone */
+/* PDM microphone (T3902) */
 #define PIN_PDM_CLK         7
 #define PIN_PDM_DIN         8
+#define PIN_PDM_SELECT      6   /* LOW = RIGHT channel */
 
 /* Haptic motor — PWM0 ch0 */
 #define PIN_HAPTIC_PWM      13

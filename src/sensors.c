@@ -16,6 +16,7 @@
 #include "nrfx_saadc.h"
 #include "nrfx_twi.h"
 #include "nrfx_pdm.h"
+#include "nrf_gpio.h"
 #include "app_error.h"
 #include "nrf_log.h"
 
@@ -133,10 +134,14 @@ static uint16_t twi_read_lux(void)
 /* -------------------------------------------------------------------------
  * PDM microphone
  * ---------------------------------------------------------------------- */
-static int16_t m_pdm_buf[512];
-static uint8_t m_pdm_db      = 0u;
-static bool    m_pdm_running = false;
-static bool    m_pdm_ready   = false;
+static int16_t m_pdm_buf0[256];
+static int16_t m_pdm_buf1[256];
+static uint8_t m_pdm_buf_idx  = 0u;
+static uint8_t m_pdm_db       = 0u;
+static bool    m_pdm_running  = false;
+static bool    m_pdm_ready    = false;
+static uint8_t m_pdm_skip     = 0u;
+#define PDM_SKIP_BUFFERS       3u   /* discard first 3 buffers (48ms settle) */
 
 static uint8_t compute_db(const int16_t * p_buf, uint16_t count)
 {
@@ -157,19 +162,29 @@ static uint8_t compute_db(const int16_t * p_buf, uint16_t count)
 
     if (mav == 0u) { return 0u; }
 
-    /* Floor log2 via clz; approximate 6 dB per octave */
+    /* Floor log2 via clz; approximate 6 dB per octave
+     * Calibrated to dB SPL using T3902 sensitivity: -26 dB FS @ 94 dB SPL
+     * At +20 dB gain: SPL_OFFSET = 94 - 6 × log2(MAV_ref @ 94 dB) = 16 */
     uint8_t log2_val = (uint8_t)(31u - (uint32_t)__builtin_clz(mav));
-    return (uint8_t)(log2_val * 6u);
+    uint8_t db_spl   = (uint8_t)(log2_val * 6u + 16u);
+    if (db_spl > 120u) { db_spl = 120u; }
+    return db_spl;
 }
 
 static void pdm_evt_handler(nrfx_pdm_evt_t const * const p_evt)
 {
     if (p_evt->buffer_requested) {
-        (void)nrfx_pdm_buffer_set(m_pdm_buf, 512u);
+        m_pdm_buf_idx ^= 1u;
+        int16_t * p = (m_pdm_buf_idx == 0u) ? m_pdm_buf0 : m_pdm_buf1;
+        (void)nrfx_pdm_buffer_set(p, 256u);
     }
 
     if (p_evt->buffer_released != NULL) {
-        m_pdm_db    = compute_db(p_evt->buffer_released, 512u);
+        if (m_pdm_skip < PDM_SKIP_BUFFERS) {
+            m_pdm_skip++;
+            return;  /* discard warmup buffer */
+        }
+        m_pdm_db    = compute_db(p_evt->buffer_released, 256u);
         m_pdm_ready = true;
         (void)nrfx_pdm_stop();
         m_pdm_running = false;
@@ -179,7 +194,16 @@ static void pdm_evt_handler(nrfx_pdm_evt_t const * const p_evt)
 
 static void pdm_init(void)
 {
+    /* Drive SELECT LOW → RIGHT channel (T3902 datasheet) */
+    nrf_gpio_cfg_output(PIN_PDM_SELECT);
+    nrf_gpio_pin_clear(PIN_PDM_SELECT);
+
     nrfx_pdm_config_t pdm_cfg = NRFX_PDM_DEFAULT_CONFIG(PIN_PDM_CLK, PIN_PDM_DIN);
+    pdm_cfg.mode       = NRF_PDM_MODE_MONO;
+    pdm_cfg.edge       = NRF_PDM_EDGE_LEFTFALLING;  /* matches old working firmware */
+    pdm_cfg.clock_freq = NRF_PDM_FREQ_1032K;
+    pdm_cfg.gain_l     = 0x50;                        /* +20 dB */
+    pdm_cfg.gain_r     = 0x50;                        /* +20 dB */
     APP_ERROR_CHECK(nrfx_pdm_init(&pdm_cfg, pdm_evt_handler));
 }
 
@@ -200,6 +224,8 @@ void sensors_start_mic(void)
     if (!m_pdm_running) {
         m_pdm_ready   = false;
         m_pdm_running = true;
+        m_pdm_skip    = 0u;
+        m_pdm_buf_idx = 0u;
         APP_ERROR_CHECK(nrfx_pdm_start());
     }
 }
