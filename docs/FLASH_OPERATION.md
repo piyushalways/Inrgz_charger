@@ -30,31 +30,31 @@
 
 ---
 
-## Metadata Page (Page 39 — 0x27000)
+## Metadata Page (Page 37 — 0x25000)
 
 ### Format
 
 Each metadata entry is a **4-byte word** packing both pointers:
 
 ```
-Bits 31–16:  write_idx  (0–4095, next slot to write)
-Bits 15–0:   sync_idx   (0–4095, last slot sent to phone)
+Bits 31–16:  write_idx  (0–5119, next slot to write)
+Bits 15–0:   sync_idx   (0–5119, last slot sent to phone)
 ```
 
 Example: `write_idx=107, sync_idx=80` → packed as `0x006B0050`
 
 ### How metadata fills up
 
-Page 39 holds 1024 words. Metadata is saved after **every flash write** (every 60 seconds):
+Page 37 holds 1024 words. Metadata is saved after **every flash write** (every 60 seconds):
 
 ```
 Address   Slot  Value       Meaning
-0x27000   0     0x006B0050  write=107, sync=80
-0x27004   1     0x006C0050  write=108, sync=80
-0x27008   2     0x006D0050  write=109, sync=80
-0x2700C   3     0xFFFFFFFF  ← blank (next write goes here)
+0x25000   0     0x006B0050  write=107, sync=80
+0x25004   1     0x006C0050  write=108, sync=80
+0x25008   2     0x006D0050  write=109, sync=80
+0x2500C   3     0xFFFFFFFF  ← blank (next write goes here)
 ...
-0x27FFC   1023  0xFFFFFFFF  ← blank
+0x25FFC   1023  0xFFFFFFFF  ← blank
 ```
 
 - **1024 entries** at 1 per minute = **~17 hours** before the page fills
@@ -64,9 +64,9 @@ Address   Slot  Value       Meaning
 ### After a phone sync
 
 ```
-0x27000   0     0x006B0050  write=107, sync=80
-0x27004   1     0x006B006B  write=107, sync=107  ← phone downloaded everything
-0x27008   2     0xFFFFFFFF  ← blank
+0x25000   0     0x006B0050  write=107, sync=80
+0x25004   1     0x006B006B  write=107, sync=107  ← phone downloaded everything
+0x25008   2     0xFFFFFFFF  ← blank
 ```
 
 ---
@@ -77,7 +77,7 @@ On power-on, the firmware must figure out where it was:
 
 ### Step 1: meta_scan()
 
-Walk page 39 from slot 0 forward. Each non-blank word updates `write_idx` and `sync_idx`. Stop at the first blank word (`0xFFFFFFFF`). The last non-blank entry is the most recent state.
+Walk page 37 from slot 0 forward. Each non-blank word updates `write_idx` and `sync_idx`. Stop at the first blank word (`0xFFFFFFFF`). The last non-blank entry is the most recent state.
 
 ```
 Read slot 0: 0x006B0050 → write=107, sync=80
@@ -88,7 +88,7 @@ Read slot 2: 0xFFFFFFFF → BLANK. Stop.
 
 ### Step 2: Bounds validation
 
-If either index is >= 4096 (corrupt metadata), reset both to 0 and log a warning.
+If either index is >= 5120 (corrupt metadata), reset both to 0 and log a warning.
 
 ### Step 3: data_scan()
 
@@ -129,20 +129,20 @@ flash_write_record(&rec) called from EVT_SENSOR_TICK:
   4. nrf_fstorage_write(addr, 8 bytes) — async, queued to SoftDevice
      If write fails → log error, don't advance write_idx, return
 
-  5. write_idx = (slot + 1) % 4096
+  5. write_idx = (slot + 1) % 5120
 
   6. flash_wait() — block until SD commits the write (~1–3 iterations)
      Timeout after 1000 iterations to prevent hang
 
   7. meta_save() — pack write_idx + sync_idx into 4-byte word
-     Write to page 39 via NVMC (~85µs, synchronous)
+     Write to page 37 via NVMC (~85µs, synchronous)
 ```
 
 ---
 
 ## Page Erase — Buffer Wrap Scenario
 
-When `write_idx` wraps all the way around (after 4096 records) and hits a page with unsynced data:
+When `write_idx` wraps all the way around (after 5120 records) and hits a page with unsynced data:
 
 ```
 BEFORE (buffer full, sync on page 42):
@@ -196,7 +196,7 @@ Phone writes 0x01 to Record char (0x152D):
      → app_on_flash_transfer_done()
 
 Transfer time (full buffer):
-  4096 records / 22 per packet = 187 notifications
+  5120 records / 22 per packet = 233 notifications
   At 100ms connection interval = ~19 seconds
   At 200ms connection interval = ~37 seconds
 ```

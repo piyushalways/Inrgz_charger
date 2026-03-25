@@ -354,15 +354,15 @@ For detailed operation flow, error handling, and power-loss recovery, see [FLASH
 ### Metadata format
 
 Each 4-byte word packs both pointers:
-- Upper 16 bits: `write_idx` (0–4095)
-- Lower 16 bits: `sync_idx` (0–4095)
+- Upper 16 bits: `write_idx` (0–5119)
+- Lower 16 bits: `sync_idx` (0–5119)
 
 Saved after every write. 1024 slots per page = ~17 hours before page erase and restart.
 
 ### Boot recovery
 
-1. `meta_scan()` — find last non-blank word in page 39 → recover write_idx + sync_idx
-2. Bounds validation — if either index >= 4096, reset to 0
+1. `meta_scan()` — find last non-blank word in page 37 → recover write_idx + sync_idx
+2. Bounds validation — if either index >= 5120, reset to 0
 3. `data_scan()` — scan forward from write_idx to find first blank slot (catches records written after last meta_save)
 
 ### Error handling
@@ -683,4 +683,4 @@ The following points from the legacy codebase should be addressed during develop
 
 ## License
 
-Proprietary — DUSQ Technologies
+DUSQ - Sleep starts at DUSQ

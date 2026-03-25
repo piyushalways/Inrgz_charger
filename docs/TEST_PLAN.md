@@ -82,7 +82,7 @@ Open J-Link RTT Viewer, connect at 4 MHz SWD.
 
 ### 4.1 Hall Sensor (P0.28)
 
-| # | Action | Expected RTT | GPIO P0.17 (BOOST_EN) | Pass |
+| # | Action | Expected RTT | GPIO P0.11 (BOOST_EN) | Pass |
 |---|--------|-------------|----------------------|------|
 | 4.1.1 | Hold magnet near hall sensor | `[IO] Hall changed` → `[SM] Lid CLOSED` | HIGH (BOOST on) | ☐ |
 | 4.1.2 | Remove magnet | `[IO] Hall changed` → `[SM] Lid OPEN` | LOW (BOOST off) | ☐ |
@@ -103,9 +103,9 @@ Open J-Link RTT Viewer, connect at 4 MHz SWD.
 | 4.3.2 | USB toggle | Blue LED flashes on, then off after ~5 s | ☐ |
 | 4.3.3 | `app_error_fault_handler` triggered (inject via debugger) | Red LED stays on continuously | ☐ |
 
-### 4.4 BOOST_EN (P0.17)
+### 4.4 BOOST_EN (P0.11)
 
-| # | Action | Measure P0.17 (multimeter) | Pass |
+| # | Action | Measure P0.11 (multimeter) | Pass |
 |---|--------|--------------------------|------|
 | 4.4.1 | Lid closed | +3.3 V (HIGH) | ☐ |
 | 4.4.2 | Lid open | 0 V (LOW) | ☐ |
@@ -140,16 +140,16 @@ Using nRF Connect, verify all 5 services after connection:
 |---------|------|------|
 | Auth | 0x1523 | ☐ |
 | Sensor | 0x1525 | ☐ |
-| Flash | 0x1528 | ☐ |
-| Haptic | 0x152D | ☐ |
+| Flash | 0x152A | ☐ |
+| Haptic | 0x152F | ☐ |
 | Battery (SIG) | 0x180F | ☐ |
 
 ### 5.4 Authentication
 
 | # | Action | Expected RTT | BLE state | Pass |
 |---|--------|-------------|-----------|------|
-| 5.4.1 | Connect; write `444553513031` (hex for "DUSQ01") to Auth char 0x1524 | `[BLE] Auth OK` | → SYS_AUTHENTICATED | ☐ |
-| 5.4.2 | Connect; write wrong PIN (e.g. `000000`) | `[BLE] Auth FAIL` | Remains SYS_CONNECTED | ☐ |
+| 5.4.1 | Connect; write `000000` (3 zero bytes) to Auth char 0x1524 | `[BLE] Auth OK` | → SYS_AUTHENTICATED | ☐ |
+| 5.4.2 | Connect; write wrong PIN (e.g. `010203`) | `[BLE] Auth FAIL` | Remains SYS_CONNECTED | ☐ |
 | 5.4.3 | Connect; do not write PIN; wait 30 s | `[BLE] Auth timeout` | → SYS_SLOW_ADV | ☐ |
 
 ---
@@ -202,7 +202,7 @@ Using nRF Connect, verify all 5 services after connection:
 |---|--------|------------------------|------|
 | 7.1 | Subscribe to Lux char (0x1526) | Notification received every 60 s | ☐ |
 | 7.2 | Subscribe to dB char (0x1527) | Notification received every 60 s | ☐ |
-| 7.3 | Subscribe to Status char (0x1530) | 10-byte notification on state change | ☐ |
+| 7.3 | Subscribe to Status char (0x1529) | 10-byte notification on state change | ☐ |
 | 7.4 | Read Battery Level (0x2A19) | Value 0–100 matching computed % | ☐ |
 | 7.5 | Hall toggle while connected | Status char notified with updated `boost_active` / `hall_state` bytes | ☐ |
 
@@ -231,7 +231,7 @@ Using nRF Connect, verify all 5 services after connection:
 
 | # | Action | Expected | Pass |
 |---|--------|---------|------|
-| 9.2.1 | Authenticate; read Count char (0x1529) | Returns unsynced record count as u32 LE | ☐ |
+| 9.2.1 | Authenticate; read Count char (0x152B) | Returns unsynced record count as u16 LE | ☐ |
 | 9.2.2 | Enable notifications on Record char (0x152B); write `01` to Transfer char (0x152A) | RTT: `[FLASH] Transfer start: N records` | ☐ |
 | 9.2.3 | Observe nRF Connect notifications | Multiple notifications received, each containing 8-byte records | ☐ |
 | 9.2.4 | Transfer completes | RTT: `[FLASH] Transfer done`; Count char reads 0 | ☐ |
@@ -241,7 +241,7 @@ Using nRF Connect, verify all 5 services after connection:
 
 | # | Action | Expected | Pass |
 |---|--------|---------|------|
-| 9.3.1 | Fill 4096 records (shorten sensor period for test, or use debugger to advance write_idx) | write_idx wraps to 0; oldest unsynced records overwritten | ☐ |
+| 9.3.1 | Fill 5120 records (shorten sensor period for test, or use debugger to advance write_idx) | write_idx wraps to 0; oldest unsynced records overwritten | ☐ |
 | 9.3.2 | Confirm no hard fault | Firmware continues operating | ☐ |
 
 ---
@@ -252,8 +252,8 @@ Using nRF Connect, verify all 5 services after connection:
 |---|--------|---------|------|
 | 10.1 | Authenticate; write `50` (u8) to Intensity char (0x1531) | Intensity stored = 50% | ☐ |
 | 10.2 | Write `0A 00 00 00` (10 s LE u32) to Timer char (0x1532) | Timer duration = 10 s stored | ☐ |
-| 10.3 | Write `01` to Haptic Control char (0x152E) | Logic analyser on P0.13: 10 kHz PWM at 50% duty cycle | ☐ |
-| 10.4 | Wait 10 s | PWM stops; Haptic Status char (0x152F) notifies `00` (idle) | ☐ |
+| 10.3 | Write `01` to Haptic Control char (0x1530) | Logic analyser on P0.13: 10 kHz PWM at 50% duty cycle | ☐ |
+| 10.4 | Wait 10 s | PWM stops; Haptic Status char (0x1533) notifies `00` (idle) | ☐ |
 | 10.5 | Write `00` to Haptic Control during active motor | PWM stops immediately | ☐ |
 | 10.6 | Write Haptic Control while **not** authenticated | RTT: `[BLE] Write rejected — not authenticated`; motor unchanged | ☐ |
 

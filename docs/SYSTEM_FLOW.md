@@ -82,7 +82,7 @@ main()
               ┌──────────────────────────┐
               │    SYS_CONNECTED (3)     │──► 30 s no auth → disconnect
               └──────────┬───────────────┘
-                         │ client writes "DUSQ01"
+                         │ client writes {0x00, 0x00, 0x00}
                          ▼
               ┌──────────────────────────┐
               │  SYS_AUTHENTICATED (4)   │
@@ -176,7 +176,7 @@ SLOW ADV (2 s interval, unlimited)
         │
         ├── 30 s auth timer starts         (SYS_CONNECTED)
         │
-        ├── [Success] Client writes "DUSQ01" to char 0x1524
+        ├── [Success] Client writes {0x00, 0x00, 0x00} to char 0x1524
         │     └── PIN match → SYS_AUTHENTICATED
         │           ├── Sensor notifications enabled
         │           ├── Battery level sent
