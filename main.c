@@ -49,8 +49,8 @@
 // PDM buffer size (samples per buffer)
 #define PDM_BUFFER_SIZE         256
 
-// Sensor read interval (10s)
-#define SENSOR_READ_INTERVAL    APP_TIMER_TICKS(3000)
+// Sensor read interval (500ms for mic debug — change back to 3000 after)
+#define SENSOR_READ_INTERVAL    APP_TIMER_TICKS(500)
 
 // APDS-9306 I2C registers
 #define APDS9306_I2C_ADDR       0x52
@@ -204,12 +204,10 @@ static uint8_t m_pdm_buffer_idx = 0;
 static volatile int64_t  m_sound_sum_sq   = 0;
 static volatile uint32_t m_sound_buf_count = 0;
 static volatile uint32_t m_pdm_skip_count = 0;
-#define PDM_SKIP_BUFFERS 3
+#define PDM_SKIP_BUFFERS 6  // T3902 needs ~20ms warmup, 6 bufs ≈ 96ms conservative
 static volatile int32_t  m_dbg_dc_offset  = 0;
-static volatile int16_t  m_dbg_sample0    = 0;
-static volatile int16_t  m_dbg_sample1    = 0;
-static volatile int16_t  m_dbg_sample2    = 0;
-static volatile int16_t  m_dbg_sample3    = 0;
+static volatile int32_t  m_dbg_mean_sq    = 0;
+static volatile int32_t  m_dbg_buf_count  = 0;
 
 // Helper: LED on = pin LOW (active-low)
 static inline void led_on(uint32_t pin)  { nrf_gpio_pin_clear(pin); }
@@ -336,27 +334,27 @@ static void pdm_event_handler(nrfx_pdm_evt_t const * p_evt)
 
         int16_t *buf = (int16_t *)p_evt->buffer_released;
 
-        // Remove DC offset (mean) before computing energy
-        int32_t sum = 0;
-        for (int i = 0; i < PDM_BUFFER_SIZE; i++)
+        // Sub-block DC removal: process in 64-sample chunks to track DC drift
+        #define SUB_BLOCK 64
+        int64_t total_sum_sq = 0;
+        for (int b = 0; b < PDM_BUFFER_SIZE; b += SUB_BLOCK)
         {
-            sum += (int32_t)buf[i];
-        }
-        int32_t dc_offset = sum / PDM_BUFFER_SIZE;
+            int32_t sum = 0;
+            for (int i = b; i < b + SUB_BLOCK; i++)
+                sum += (int32_t)buf[i];
+            int32_t dc = sum / SUB_BLOCK;
 
-        int64_t sum_sq = 0;
-        for (int i = 0; i < PDM_BUFFER_SIZE; i++)
-        {
-            int32_t s = (int32_t)buf[i] - dc_offset;
-            sum_sq += s * s;
+            int64_t sub_sq = 0;
+            for (int i = b; i < b + SUB_BLOCK; i++)
+            {
+                int32_t s = (int32_t)buf[i] - dc;
+                sub_sq += s * s;
+            }
+            total_sum_sq += sub_sq;
+            m_dbg_dc_offset = dc;  // last sub-block DC
         }
-        m_sound_sum_sq += sum_sq / PDM_BUFFER_SIZE;
+        m_sound_sum_sq += total_sum_sq / PDM_BUFFER_SIZE;
         m_sound_buf_count++;
-        m_dbg_dc_offset = dc_offset;
-        m_dbg_sample0 = buf[0];
-        m_dbg_sample1 = buf[1];
-        m_dbg_sample2 = buf[2];
-        m_dbg_sample3 = buf[3];
     }
     next_buf:
 
@@ -371,10 +369,10 @@ static void pdm_init_sensor(void)
 {
     nrfx_pdm_config_t config = NRFX_PDM_DEFAULT_CONFIG(PDM_CLK_PIN, PDM_DIN_PIN);
     config.mode       = NRF_PDM_MODE_MONO;
-    config.edge       = NRF_PDM_EDGE_LEFTFALLING;
+    config.edge       = NRF_PDM_EDGE_LEFTRISING;  // T3902 SELECT=GND → RIGHT ch, sample on rising
     config.clock_freq = NRF_PDM_FREQ_1032K;
-    config.gain_l     = 0x28;
-    config.gain_r     = 0x28;
+    config.gain_l     = 0x50;   // +20 dB max gain for speech-level pickup
+    config.gain_r     = 0x50;
 
     ret_code_t err_code = nrfx_pdm_init(&config, pdm_event_handler);
     APP_ERROR_CHECK(err_code);
@@ -397,8 +395,15 @@ static uint32_t ilog2_fixed(int64_t x)
     return (msb << 8) | (frac & 0xFF);
 }
 
-// Convert mean-of-squares to approximate dB
-// dB = 10 * log10(mean_sq) = ilog2_fixed(mean_sq) * 3010 / 256000
+// dB SPL calibration from T3902 datasheet (DS-000357):
+// Standard mode: sensitivity = -26 dBFS @ 94 dB SPL, AOP = 120 dB SPL
+// nRF52 gain 0x50 = +20 dB → effective -6 dBFS @ 94 dB SPL
+// RMS@94dB = 32767 * 10^(-6/20) / sqrt(2) = 11610
+// mean_sq@94dB = 11610^2 = 134,792,100 → raw_dB = 81.3
+// DB_SPL_OFFSET = 94 - 81.3 ≈ +13
+// Note: clips at 100 dB SPL due to +20 dB gain
+#define DB_SPL_OFFSET  13
+
 static uint8_t compute_db(void)
 {
     uint32_t count = m_sound_buf_count;
@@ -409,12 +414,16 @@ static uint8_t compute_db(void)
     m_sound_sum_sq   = 0;
     m_sound_buf_count = 0;
 
+    m_dbg_mean_sq   = (int32_t)mean_sq;
+    m_dbg_buf_count = (int32_t)count;
+
     if (mean_sq <= 0) return 0;
 
     uint32_t log2_fp = ilog2_fixed(mean_sq);
-    uint32_t db = (log2_fp * 3010UL) / 256000UL;
-    if (db > 120) db = 120;
-    return (uint8_t)db;
+    int32_t raw_db = (int32_t)((log2_fp * 3010UL) / 256000UL);
+    if (raw_db < 0)   raw_db = 0;
+    if (raw_db > 120)  raw_db = 120;
+    return (uint8_t)raw_db;
 }
 
 
@@ -996,14 +1005,8 @@ static void sensor_timer_handler(void * p_context)
         nrf_delay_ms(200);   // ~50ms settle + ~150ms measurement
         db_val = compute_db();
         nrfx_pdm_stop();
-        NRF_LOG_INFO("Sound: %d dB  dc=%d", db_val, m_dbg_dc_offset);
-        {
-            int16_t *raw = m_pdm_buffer[m_pdm_buffer_idx ^ 1];
-            NRF_LOG_INFO("PDM[0..7]: %d %d %d %d", raw[0], raw[1], raw[2], raw[3]);
-            NRF_LOG_INFO("PDM[4..7]: %d %d %d %d", raw[4], raw[5], raw[6], raw[7]);
-            NRF_LOG_INFO("PDM[8..11]: %d %d %d %d", raw[8], raw[9], raw[10], raw[11]);
-            NRF_LOG_INFO("PDM[12..15]: %d %d %d %d", raw[12], raw[13], raw[14], raw[15]);
-        }
+        NRF_LOG_INFO("Sound: %d raw_dB", db_val);
+        NRF_LOG_INFO("  mean_sq=%d bufs=%d dc=%d", m_dbg_mean_sq, m_dbg_buf_count, m_dbg_dc_offset);
     }
 
     // Update BLE characteristics + notify
