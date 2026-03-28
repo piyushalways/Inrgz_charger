@@ -131,7 +131,11 @@ _build/nrf52810_xxaa/main.c.o: ../../../main.c \
  c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\arm-none-eabi\include\stdlib.h \
  c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\arm-none-eabi\include\machine\stdlib.h \
  c:\nrf_sdk\components\libraries\balloc\nrf_balloc.h \
- c:\nrf_sdk\components\libraries\log\nrf_log_default_backends.h
+ c:\nrf_sdk\components\libraries\log\nrf_log_default_backends.h \
+ c:\nrf_sdk\integration\nrfx\legacy\nrf_drv_gpiote.h \
+ c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_gpiote.h \
+ c:\nrf_sdk\modules\nrfx\hal\nrf_gpiote.h \
+ c:\nrf_sdk\modules\nrfx\hal\nrf_gpio.h
 c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\lib\gcc\arm-none-eabi\10.3.1\include\stdint.h:
 c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\arm-none-eabi\include\stdint.h:
 c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\arm-none-eabi\include\machine\_default_types.h:
@@ -268,3 +272,7 @@ c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\arm-none-eabi
 c:\program\ files\ (x86)\gnu\ arm\ embedded\ toolchain\10\ 2021.10\arm-none-eabi\include\machine\stdlib.h:
 c:\nrf_sdk\components\libraries\balloc\nrf_balloc.h:
 c:\nrf_sdk\components\libraries\log\nrf_log_default_backends.h:
+c:\nrf_sdk\integration\nrfx\legacy\nrf_drv_gpiote.h:
+c:\nrf_sdk\modules\nrfx\drivers\include\nrfx_gpiote.h:
+c:\nrf_sdk\modules\nrfx\hal\nrf_gpiote.h:
+c:\nrf_sdk\modules\nrfx\hal\nrf_gpio.h:

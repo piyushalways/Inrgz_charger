@@ -27,11 +27,15 @@
 #include "nrf_log_default_backends.h"
 
 #include "nrf_gpio.h"
+#include "nrf_drv_gpiote.h"
 
-// Custom LED pins (active-low)
+// Custom LED pins (active-low): P0.22=Green, P0.23=Blue, P0.24=Red
 #define LED_1_PIN 22
 #define LED_2_PIN 23
-#define LED_3_PIN 24
+#define LED_3_PIN 24  // Red
+
+// Hall sensor (DRV5032AJLPGM) — active-low: LOW = magnet present
+#define HALL_PIN  28
 
 // TWI (I2C) pins for APDS-9306 light sensor
 #define TWI_SCL_PIN             27
@@ -42,15 +46,27 @@
 #define PDM_DIN_PIN             8
 #define PDM_SELECT_PIN          6
 
-// SAADC: MCP9700T temperature sensor on P0.29 = AIN5
+// SAADC channels
 #define ADC_CHANNEL_TEMP        0
-#define ADC_AIN_TEMP            NRF_SAADC_INPUT_AIN5
+#define ADC_AIN_TEMP            NRF_SAADC_INPUT_AIN5   // P0.29 MCP9700T
+#define ADC_CHANNEL_VBUS        1
+#define ADC_AIN_VBUS            NRF_SAADC_INPUT_AIN6   // P0.30 VBUSPROBE
+#define ADC_CHANNEL_VBAT        2
+#define ADC_AIN_VBAT            NRF_SAADC_INPUT_AIN7   // P0.31 VBATPROBE
+
+// Probe enable pins
+#define VBUSPROBE_EN_PIN        20   // P0.20 — drive HIGH to keep VBUS sense circuit powered
+#define VBATPROBE_EN_PIN        15   // P0.15 — drive LOW to enable PNP switch → divider active
+
+// VBUS digital detect and Boost EN
+#define VBUS_DETECT_PIN         30   // P0.30 — digital HIGH = USB present
+#define BOOST_EN_PIN            11   // P0.11 — IP2501 boost enable, HIGH = enabled
 
 // PDM buffer size (samples per buffer)
 #define PDM_BUFFER_SIZE         256
 
-// Sensor read interval (500ms for mic debug — change back to 3000 after)
-#define SENSOR_READ_INTERVAL    APP_TIMER_TICKS(500)
+// Sensor read interval
+#define SENSOR_READ_INTERVAL    APP_TIMER_TICKS(3000)
 
 // APDS-9306 I2C registers
 #define APDS9306_I2C_ADDR       0x52
@@ -121,6 +137,8 @@
 NRF_BLE_GATT_DEF(m_gatt);
 NRF_BLE_QWR_DEF(m_qwr);
 APP_TIMER_DEF(m_sensor_timer);
+APP_TIMER_DEF(m_hall_led_timer);
+APP_TIMER_DEF(m_vbus_led_timer);
 
 static uint16_t m_conn_handle = BLE_CONN_HANDLE_INVALID;
 static uint16_t m_service_handle;
@@ -143,6 +161,10 @@ static ble_gatts_char_handles_t m_gpio_ctrl_handles;
 static bool m_saadc_enabled = true;
 static bool m_light_enabled = true;
 static bool m_mic_enabled   = true;
+
+// Event detection state
+static volatile bool m_hall_event = false;   // set by GPIOTE ISR, cleared in main loop
+static volatile bool m_vbus_event = false;   // set by GPIOTE ISR, cleared in main loop
 
 static uint8_t m_adv_handle = BLE_GAP_ADV_SET_HANDLE_NOT_SET;
 static uint8_t m_enc_advdata[BLE_GAP_ADV_SET_DATA_SIZE_MAX];
@@ -168,33 +190,12 @@ static const nrfx_twi_t m_twi = NRFX_TWI_INSTANCE(0);
 // PWM for haptic motor on P0.13
 static nrfx_pwm_t m_pwm0 = NRFX_PWM_INSTANCE(0);
 
-// Haptic vibration pattern: ramp up → full → ramp down → off
-// Each step plays for (repeats+1) PWM periods. At 1MHz/100 top = 10kHz PWM,
-// repeats=99 → each step ≈ 10ms.  16 steps × 10ms = ~160ms per cycle.
-static nrf_pwm_values_common_t m_haptic_pattern[] = {
-    75,  // 25% (ramp up)
-    50,  // 50%
-    25,  // 75%
-    0,   // 100% (full)
-    0,   // 100%
-    0,   // 100%
-    0,   // 100%
-    0,   // 100%
-    0,   // 100%
-    0,   // 100%
-    25,  // 75% (ramp down)
-    50,  // 50%
-    75,  // 25%
-    100, // 0% (off — pause)
-    100, // 0%
-    100, // 0%
-};
-// Note: nRF PWM compare value = top - duty%, so 0 = 100% ON, 100 = OFF
-
-static nrf_pwm_sequence_t m_haptic_seq = {
-    .values.p_common = m_haptic_pattern,
-    .length          = sizeof(m_haptic_pattern) / sizeof(m_haptic_pattern[0]),
-    .repeats         = 99,   // each step held for 100 PWM cycles ≈ 10ms
+// Haptic: constant 100% duty cycle (compare=0 with TOP=100 → full ON)
+static nrf_pwm_values_common_t m_haptic_val_100 = 0;
+static nrf_pwm_sequence_t m_haptic_seq_100 = {
+    .values.p_common = &m_haptic_val_100,
+    .length          = 1,
+    .repeats         = 0,
     .end_delay       = 0
 };
 
@@ -449,7 +450,12 @@ static void adc_init(void)
     err_code = nrf_drv_saadc_channel_init(ADC_CHANNEL_TEMP, &temp_ch_config);
     APP_ERROR_CHECK(err_code);
 
-    NRF_LOG_INFO("ADC init: Temp on P0.29 (AIN5)");
+    nrf_saadc_channel_config_t vbat_ch_config =
+        NRF_DRV_SAADC_DEFAULT_CHANNEL_CONFIG_SE(ADC_AIN_VBAT);
+    err_code = nrf_drv_saadc_channel_init(ADC_CHANNEL_VBAT, &vbat_ch_config);
+    APP_ERROR_CHECK(err_code);
+
+    NRF_LOG_INFO("ADC init: Temp(AIN5), VBAT(AIN7)");
 }
 
 static int16_t adc_read_channel(uint8_t channel)
@@ -495,7 +501,7 @@ static void haptic_pwm_init(void)
 
 static void haptic_start(void)
 {
-    nrfx_pwm_simple_playback(&m_pwm0, &m_haptic_seq, 1,
+    nrfx_pwm_simple_playback(&m_pwm0, &m_haptic_seq_100, 1,
                               NRFX_PWM_FLAG_LOOP);
 }
 
@@ -533,14 +539,77 @@ static void twi_init(void)
 
 static void leds_init(void)
 {
-    nrf_gpio_cfg_output(LED_1_PIN);
-    nrf_gpio_cfg_output(LED_2_PIN);
-    nrf_gpio_cfg_output(LED_3_PIN);
+    // H0S1: high-drive sink for active-low LEDs — all off at boot, BLE controls them
+    nrf_gpio_cfg(LED_1_PIN, NRF_GPIO_PIN_DIR_OUTPUT, NRF_GPIO_PIN_INPUT_DISCONNECT,
+                 NRF_GPIO_PIN_NOPULL, NRF_GPIO_PIN_H0S1, NRF_GPIO_PIN_NOSENSE);
+    nrf_gpio_cfg(LED_2_PIN, NRF_GPIO_PIN_DIR_OUTPUT, NRF_GPIO_PIN_INPUT_DISCONNECT,
+                 NRF_GPIO_PIN_NOPULL, NRF_GPIO_PIN_H0S1, NRF_GPIO_PIN_NOSENSE);
+    nrf_gpio_cfg(LED_3_PIN, NRF_GPIO_PIN_DIR_OUTPUT, NRF_GPIO_PIN_INPUT_DISCONNECT,
+                 NRF_GPIO_PIN_NOPULL, NRF_GPIO_PIN_H0S1, NRF_GPIO_PIN_NOSENSE);
     led_off(LED_1_PIN);
     led_off(LED_2_PIN);
     led_off(LED_3_PIN);
+
+    // VBUSPROBE_EN stays HIGH always — keeps sense circuit powered so P0.30 tracks VBUS
+    nrf_gpio_cfg_output(VBUSPROBE_EN_PIN);
+    nrf_gpio_pin_set(VBUSPROBE_EN_PIN);
+    // VBATPROBE_EN — toggled LOW/HIGH per read (PNP switch)
+    nrf_gpio_cfg_output(VBATPROBE_EN_PIN);
+    nrf_gpio_pin_set(VBATPROBE_EN_PIN);
+
+    // Boost EN — LOW at boot (no magnet assumed)
+    nrf_gpio_cfg_output(BOOST_EN_PIN);
+    nrf_gpio_pin_clear(BOOST_EN_PIN);
 }
 
+// LED event timer callbacks — turn off LED after 3s blink
+static void hall_led_timer_handler(void *p_context)  { led_off(LED_1_PIN); }
+static void vbus_led_timer_handler(void *p_context)  { led_off(LED_2_PIN); }
+
+// ============================================================
+//                    Hall Sensor (GPIOTE interrupt)
+// ============================================================
+
+static void hall_gpiote_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity_t action)
+{
+    m_hall_event = true;  // set flag, handled in main loop
+}
+
+static void hall_sensor_init(void)
+{
+    ret_code_t err_code = nrf_drv_gpiote_init();
+    APP_ERROR_CHECK(err_code);
+
+    // Low-power PORT sense, both edges, internal pull-up
+    nrf_drv_gpiote_in_config_t config = GPIOTE_CONFIG_IN_SENSE_TOGGLE(false);
+    config.pull = NRF_GPIO_PIN_PULLUP;
+
+    err_code = nrf_drv_gpiote_in_init(HALL_PIN, &config, hall_gpiote_handler);
+    APP_ERROR_CHECK(err_code);
+    nrf_drv_gpiote_in_event_enable(HALL_PIN, true);
+    NRF_LOG_INFO("Hall sensor init on P0.%d (GPIOTE IRQ)", HALL_PIN);
+}
+
+// ============================================================
+//                    VBUS Detect (GPIOTE interrupt)
+// ============================================================
+
+static void vbus_gpiote_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity_t action)
+{
+    m_vbus_event = true;
+}
+
+static void vbus_detect_init(void)
+{
+    // GPIOTE already initialized by hall_sensor_init — just add this pin
+    nrf_drv_gpiote_in_config_t config = GPIOTE_CONFIG_IN_SENSE_TOGGLE(false);
+    config.pull = NRF_GPIO_PIN_NOPULL;
+
+    ret_code_t err_code = nrf_drv_gpiote_in_init(VBUS_DETECT_PIN, &config, vbus_gpiote_handler);
+    APP_ERROR_CHECK(err_code);
+    nrf_drv_gpiote_in_event_enable(VBUS_DETECT_PIN, true);
+    NRF_LOG_INFO("VBUS detect init on P0.%d (GPIOTE IRQ)", VBUS_DETECT_PIN);
+}
 
 static void timers_init(void)
 {
@@ -963,9 +1032,10 @@ static void sensor_notify(ble_gatts_char_handles_t *p_handles,
 
 static void sensor_timer_handler(void * p_context)
 {
-    int8_t   temp_c  = 0;
-    uint16_t lux_ble = 0;
-    uint8_t  db_val  = 0;
+    int8_t   temp_c     = 0;
+    uint16_t lux_ble    = 0;
+    uint8_t  db_val     = 0;
+    int32_t  vbat_actual = 0;
 
     // Read temperature (MCP9700T on P0.29)
     if (m_saadc_enabled)
@@ -973,7 +1043,6 @@ static void sensor_timer_handler(void * p_context)
         int16_t adc_raw = adc_read_channel(ADC_CHANNEL_TEMP);
         int32_t mv = (adc_raw * 3600) / 1024;
         temp_c = (int8_t)((mv - 500) / 10);
-        NRF_LOG_INFO("Temp: %d C (%d mV)", temp_c, mv);
     }
 
     // Read light sensor (APDS-9306) — enable TWI only for the read
@@ -988,7 +1057,6 @@ static void sensor_timer_handler(void * p_context)
                 uint32_t lux_full = apds9306_get_lux(als_raw);
                 uint32_t half = lux_full / 2;
                 lux_ble = (half > 65535) ? 65535 : (uint16_t)half;
-                NRF_LOG_INFO("Light: %d lux (raw: %d)", lux_full, als_raw);
             }
         }
         nrfx_twi_disable(&m_twi);
@@ -1005,9 +1073,21 @@ static void sensor_timer_handler(void * p_context)
         nrf_delay_ms(200);   // ~50ms settle + ~150ms measurement
         db_val = compute_db();
         nrfx_pdm_stop();
-        NRF_LOG_INFO("Sound: %d raw_dB", db_val);
-        NRF_LOG_INFO("  mean_sq=%d bufs=%d dc=%d", m_dbg_mean_sq, m_dbg_buf_count, m_dbg_dc_offset);
     }
+
+
+    // VBAT probe
+    if (m_saadc_enabled)
+    {
+        nrf_gpio_pin_clear(VBATPROBE_EN_PIN);
+        nrf_delay_us(100);
+        int16_t vbat_raw = adc_read_channel(ADC_CHANNEL_VBAT);
+        nrf_gpio_pin_set(VBATPROBE_EN_PIN);
+        int32_t vbat_mv = ((int32_t)vbat_raw * 3600) / 1024;
+        vbat_actual = vbat_mv * 2;
+    }
+
+    NRF_LOG_INFO("T:%dC L:%dlux S:%ddB B:%dmV", temp_c, lux_ble, db_val, vbat_actual);
 
     // Update BLE characteristics + notify
     sensor_notify(&m_temp_char_handles, (uint8_t *)&temp_c, 1);
@@ -1152,6 +1232,27 @@ static void power_management_init(void)
 
 static void idle_state_handle(void)
 {
+    if (m_hall_event)
+    {
+        m_hall_event = false;
+        bool magnet = (nrf_gpio_pin_read(HALL_PIN) == 0);  // LOW = magnet present
+        led_on(LED_1_PIN);  // Green blink 3s
+        app_timer_start(m_hall_led_timer, APP_TIMER_TICKS(3000), NULL);
+        NRF_LOG_INFO("Hall: magnet %s", magnet ? "DETECTED" : "REMOVED");
+        // Boost EN follows magnet state
+        if (magnet)
+            nrf_gpio_pin_set(BOOST_EN_PIN);    // magnet present → boost ON
+        else
+            nrf_gpio_pin_clear(BOOST_EN_PIN);  // magnet removed → boost OFF
+    }
+    if (m_vbus_event)
+    {
+        m_vbus_event = false;
+        bool connected = (nrf_gpio_pin_read(VBUS_DETECT_PIN) == 1);
+        led_on(LED_2_PIN);  // Blue blink 3s
+        app_timer_start(m_vbus_led_timer, APP_TIMER_TICKS(3000), NULL);
+        NRF_LOG_INFO("VBUS: %s", connected ? "CONNECTED" : "DISCONNECTED");
+    }
     if (NRF_LOG_PROCESS() == false)
     {
         nrf_pwr_mgmt_run();
@@ -1165,7 +1266,6 @@ int main(void)
     NRF_LOG_INFO("=== Boot start ===");
     NRF_LOG_FLUSH();
     leds_init();
-    led_on(LED_2_PIN);
 
     NRF_LOG_INFO("1-timers"); NRF_LOG_FLUSH();
     timers_init();
@@ -1183,6 +1283,11 @@ int main(void)
     advertising_init();
     NRF_LOG_INFO("8-conn_params"); NRF_LOG_FLUSH();
     conn_params_init();
+
+    // Hall sensor GPIOTE interrupt
+    hall_sensor_init();
+    // VBUS detect GPIOTE interrupt (GPIOTE already init'd by hall)
+    vbus_detect_init();
 
     // PWM haptic motor on P0.13
     haptic_pwm_init();
@@ -1203,10 +1308,15 @@ int main(void)
 
     // PDM started on-demand inside sensor_timer_handler to save power
 
-    // Start 10s sensor read timer
+    // Create timers
     ret_code_t err_code;
     err_code = app_timer_create(&m_sensor_timer, APP_TIMER_MODE_REPEATED, sensor_timer_handler);
     APP_ERROR_CHECK(err_code);
+    err_code = app_timer_create(&m_hall_led_timer, APP_TIMER_MODE_SINGLE_SHOT, hall_led_timer_handler);
+    APP_ERROR_CHECK(err_code);
+    err_code = app_timer_create(&m_vbus_led_timer, APP_TIMER_MODE_SINGLE_SHOT, vbus_led_timer_handler);
+    APP_ERROR_CHECK(err_code);
+
     err_code = app_timer_start(m_sensor_timer, SENSOR_READ_INTERVAL, NULL);
     APP_ERROR_CHECK(err_code);
 

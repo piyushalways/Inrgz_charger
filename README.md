@@ -4,26 +4,34 @@ BLE peripheral firmware for the nRF52810 SoC using the S112 SoftDevice. Advertis
 
 ## Hardware
 
-| Function         | Pin   | Peripheral | Notes                          |
-|------------------|-------|------------|--------------------------------|
-| LED 1            | P0.22 | GPIO       | Active-low, BLE controlled     |
-| LED 2            | P0.23 | GPIO       | Active-low, BLE controlled     |
-| LED 3            | P0.24 | GPIO       | Active-low, BLE controlled     |
-| UART TX (log)    | P0.03 | UART       | 115200 baud, debug output      |
-| Temp sensor      | P0.29 | SAADC AIN5 | MCP9700T analog output         |
-| I2C SCL          | P0.27 | TWI0       | APDS-9306-065 light sensor     |
-| I2C SDA          | P0.26 | TWI0       | APDS-9306-065 light sensor     |
-| PDM CLK          | P0.07 | PDM        | T3902 microphone clock         |
-| PDM DATA         | P0.08 | PDM        | T3902 microphone data          |
-| PDM SELECT       | P0.06 | GPIO       | Driven LOW for L-channel mono  |
-| Haptic Motor     | P0.13 | GPIO       | BLE controlled (0x1240), active-high |
+| Function         | Pin   | Peripheral   | Notes                                          |
+|------------------|-------|--------------|------------------------------------------------|
+| LED Green        | P0.22 | GPIO H0S1    | Active-low, BLE controlled                     |
+| LED Blue         | P0.23 | GPIO H0S1    | Active-low, BLE controlled + VBUS event blink  |
+| LED Red          | P0.24 | GPIO H0S1    | Active-low, BLE controlled                     |
+| UART TX (log)    | P0.03 | UART         | 115200 baud, RTT debug output                  |
+| Temp sensor      | P0.29 | SAADC AIN5   | MCP9700T analog output                         |
+| I2C SCL          | P0.27 | TWI0         | APDS-9306-065 light sensor                     |
+| I2C SDA          | P0.26 | TWI0         | APDS-9306-065 light sensor                     |
+| PDM CLK          | P0.07 | PDM          | T3902 microphone clock                         |
+| PDM DATA         | P0.08 | PDM          | T3902 microphone data                          |
+| PDM SELECT       | P0.06 | GPIO         | Driven LOW for L-channel mono                  |
+| Haptic Motor     | P0.13 | PWM (nrfx)   | BLE controlled (0x1240), 100% duty when ON     |
+| Hall Sensor      | P0.28 | GPIOTE       | DRV5032, active-low, GPIOTE interrupt both edges |
+| VBUS Detect      | P0.30 | GPIOTE       | Digital HIGH = USB present, interrupt both edges |
+| VBUS Sense Power | P0.20 | GPIO         | Output HIGH always — powers sense resistor divider |
+| VBAT Probe EN    | P0.15 | GPIO         | Toggled LOW/HIGH per SAADC read (PNP switch)   |
+| VBAT Probe       | P0.31 | SAADC AIN7   | Battery voltage via divider, polled every 3s   |
+| Boost EN         | P0.11 | GPIO         | IP2501 boost enable — HIGH when magnet present |
 
 ### Sensors
 
 **MCP9700T** (Temperature)
 - Analog output: Vout = 500 mV + 10 mV/°C
-- Connected to AIN5 (P0.29), read via SAADC
+- Connected to AIN5 (P0.29), read via SAADC every 3s
 - Conversion: `temp_c = (adc_mv - 500) / 10`
+
+## BLE Service
 
 **APDS-9306-065** (Ambient Light)
 - I2C address: 0x52
@@ -37,7 +45,20 @@ BLE peripheral firmware for the nRF52810 SoC using the S112 SoftDevice. Advertis
 - dB computed using integer-only math (no floating point / libm)
 - RMS computed from PDM buffer, converted to dB via fixed-point log2
 
-## BLE Service
+**DRV5032AJLPGM** (Hall Sensor)
+- Push-pull output, active-low: LOW = magnet present
+- GPIOTE PORT interrupt on both edges (no polling)
+- Green LED blinks 3s on each edge; Boost EN (P0.11) mirrors magnet state
+
+**VBUS Detection**
+- P0.20 drives HIGH at boot to permanently power the sense resistor divider
+- P0.30 read as digital GPIO: HIGH = USB present
+- GPIOTE PORT interrupt on both edges — immediate response, no polling
+- Blue LED blinks 3s on plug/unplug; RTT logs `VBUS: CONNECTED / DISCONNECTED`
+
+**Battery Voltage (VBAT)**
+- P0.15 (VBATPROBE_EN) toggled LOW to enable PNP switch → P0.31 (AIN7) reads divider
+- Polled every 3s alongside other sensors, printed in RTT sensor line
 
 **Service UUID:** `0x1234`
 
@@ -92,17 +113,21 @@ main()
   |     |-- led_service_init()      LED char (0x1235)
   |     |-- sensor_chars_init()     Temp/Lux/dB chars (0x1236-0x1238)
   |
-  |-- adc_init()               SAADC for MCP9700T (AIN5)
+  |-- adc_init()               SAADC for MCP9700T (AIN5) + VBAT (AIN7)
   |-- twi_init()               I2C for APDS-9306
   |-- apds9306_init()          Light sensor: 1x gain, 18-bit, 100ms
   |-- pdm_init_sensor()        PDM mic: 16kHz, mono, continuous
+  |-- hall_sensor_init()       GPIOTE on P0.28, both edges, pullup
+  |-- vbus_detect_init()       GPIOTE on P0.30, both edges, no pull
   |
   |-- advertising_init()       Adv name + service UUID
   |-- conn_params_init()
   |-- advertising_start()
-  |-- Start sensor timer       3s periodic → sensor_read_handler()
+  |-- Start sensor timer       3s periodic → sensor_timer_handler()
   |
   +-- for(;;) idle_state_handle()
+        |-- Hall event?        Green LED 3s, Boost EN follows magnet
+        |-- VBUS event?        Blue LED 3s, log CONNECTED/DISCONNECTED
         |-- Flush logs
         |-- sd_app_evt_wait (low-power sleep)
 ```
@@ -110,10 +135,12 @@ main()
 ### Sensor Read Cycle (every 3s)
 
 ```
-sensor_read_handler()
+sensor_timer_handler()
   |-- Read SAADC (AIN5) → mV → °C → update temp char (0x1236)
   |-- Read APDS-9306 ALS → lux → lux/2 → update lux char (0x1237)
   |-- Compute dB from PDM RMS → update dB char (0x1238)
+  |-- Toggle VBATPROBE_EN (P0.15) → read AIN7 → battery mV
+  |-- RTT: "T:xxC L:xxlux S:xxdB B:xxxxmV"
   |-- Send notifications if client subscribed
 ```
 
@@ -171,6 +198,8 @@ RAM
 - **No UARTE** — nRF52810 only supports legacy UART (non-DMA)
 - **Integer-only dB math** — no floating point or libm dependency for PDM processing
 - **Single BLE connection** — S112 supports 1 peripheral link
+- **GPIOTE PORT events** — Hall (P0.28) and VBUS (P0.30) share PORT sense (low-power, no dedicated GPIOTE channels); both set volatile flags processed in main loop
+- **VBUS no longer ADC** — P0.30 is a digital GPIO; VBUS presence is HIGH/LOW, not a voltage reading
 
 ## Testing
 
